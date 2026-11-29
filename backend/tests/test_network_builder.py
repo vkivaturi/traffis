@@ -175,6 +175,21 @@ class TestCompilerAndStore(unittest.TestCase):
             # Forward inner lane (1) connects to backward inner lane (1)
             self.assertIn('from="A_B_f_0" to="A_B_b_1" fromLane="1" toLane="1"', con_xml)
 
+    def test_driving_style_profiles_compile(self):
+        for style, expected_token in (
+            ("very_disciplined", 'tau="1.5"'),
+            ("chaotic", 'laneChangeModel="SL2015"'),
+        ):
+            data = _minimal_valid_dict()
+            data["id"] = f"style_{style}"
+            data["settings"] = {"drive_side": "left", "default_speed_kmh": 50, "lane_width_m": 3.2, "driving_style": style}
+            project = NetworkProject.model_validate(data)
+            self.assertEqual(validate_network(project), [])
+            with tempfile.TemporaryDirectory() as tmp:
+                res = compile_network(project, Path(tmp))
+                rou_xml = res.route_file.read_text(encoding="utf-8")
+                self.assertIn(expected_token, rou_xml)
+
     def test_uturn_validation_rejects_oneway_and_excess_lanes(self):
         data = _minimal_valid_dict()
         data["roads"][0]["lanes_back"] = 0

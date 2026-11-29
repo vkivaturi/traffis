@@ -6,6 +6,7 @@ import {
   pickSumoHomeFolder,
   saveAndStartBackend,
 } from '../utils/tauri';
+import './DesktopSetupModal.css';
 
 interface DesktopSetupModalProps {
   isOpen: boolean;
@@ -66,18 +67,16 @@ export const DesktopSetupModal: React.FC<DesktopSetupModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-md p-4">
-      <div className="w-full max-w-xl rounded-2xl border border-slate-700/70 bg-slate-900 shadow-2xl overflow-hidden">
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800">
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-lg bg-sky-500/15 border border-sky-500/30 flex items-center justify-center text-sky-400">
-              <Terminal className="w-5 h-5" />
+    <div className="dsm-backdrop">
+      <div className="dsm-card">
+        <div className="dsm-header">
+          <div className="dsm-header-left">
+            <div className="dsm-icon-box">
+              <Terminal size={19} />
             </div>
             <div>
-              <h2 className="text-base font-semibold text-slate-100">
-                Traffis Desktop Environment Setup
-              </h2>
-              <p className="text-xs text-slate-400">
+              <h2 className="dsm-title">Traffis Desktop Environment Setup</h2>
+              <p className="dsm-subtitle">
                 Point Traffis to your local Python and Eclipse SUMO installations
               </p>
             </div>
@@ -86,119 +85,113 @@ export const DesktopSetupModal: React.FC<DesktopSetupModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors"
+              className="dsm-close-btn"
               title="Close"
             >
-              <X className="w-4 h-4" />
+              <X size={16} />
             </button>
           )}
         </div>
 
-        <form onSubmit={handleSubmit} className="p-6 space-y-5">
+        <form onSubmit={handleSubmit} className="dsm-form">
           {status?.backend_running && (
-            <div className="flex items-center gap-2.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-300">
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <div className="dsm-banner-ok">
+              <CheckCircle2 size={16} style={{ flexShrink: 0 }} />
               <span>
-                Backend is running on <code className="font-mono">127.0.0.1:{status.backend_port}</code>
+                Backend is running on <code className="dsm-code">127.0.0.1:{status.backend_port}</code>
               </span>
             </div>
           )}
 
           {error && (
-            <div className="flex items-start gap-2.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-3 text-xs text-rose-200">
-              <AlertCircle className="w-4 h-4 shrink-0 text-rose-400 mt-0.5" />
-              <pre className="whitespace-pre-wrap font-mono text-[11px] leading-relaxed break-all">
-                {error}
-              </pre>
+            <div className="dsm-banner-err">
+              <AlertCircle size={16} color="#fb7185" style={{ flexShrink: 0, marginTop: '1px' }} />
+              <pre className="dsm-err-pre">{error}</pre>
             </div>
           )}
 
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
-              <label className="text-xs font-medium text-slate-300">
-                Python Executable Path
-              </label>
+          <div className="dsm-field">
+            <div className="dsm-field-head">
+              <label className="dsm-label">Python Executable Path</label>
               {status?.detected_python && pythonPath !== status.detected_python && (
                 <button
                   type="button"
                   onClick={() => setPythonPath(status.detected_python!)}
-                  className="text-[11px] text-sky-400 hover:text-sky-300 transition-colors"
+                  className="dsm-link-btn"
                 >
                   Use detected
                 </button>
               )}
             </div>
-            <div className="flex gap-2">
+            <div className="dsm-input-row">
               <input
                 type="text"
                 value={pythonPath}
                 onChange={(e) => setPythonPath(e.target.value)}
                 placeholder="/path/to/backend/.venv/bin/python"
-                className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600 focus:border-sky-500 focus:outline-none"
+                className="dsm-input"
                 required
               />
               <button
                 type="button"
                 onClick={handleBrowsePython}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 transition-colors"
+                className="dsm-browse-btn"
               >
-                <FolderOpen className="w-3.5 h-3.5" />
+                <FolderOpen size={14} />
                 Browse
               </button>
             </div>
-            <p className="text-[11px] text-slate-500">
-              Must have <code className="text-slate-400">fastapi</code>,{' '}
-              <code className="text-slate-400">uvicorn</code>, and{' '}
-              <code className="text-slate-400">traci</code> installed (e.g.{' '}
-              <code className="text-slate-400">backend/.venv/bin/python</code>).
+            <p className="dsm-hint">
+              Must have <code className="dsm-code">fastapi</code>,{' '}
+              <code className="dsm-code">uvicorn</code>, and{' '}
+              <code className="dsm-code">traci</code> installed (e.g.{' '}
+              <code className="dsm-code">backend/.venv/bin/python</code>).
             </p>
           </div>
 
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
-              <label className="text-xs font-medium text-slate-300">
-                SUMO_HOME Directory
-              </label>
+          <div className="dsm-field">
+            <div className="dsm-field-head">
+              <label className="dsm-label">SUMO_HOME Directory</label>
               {status?.detected_sumo_home && sumoHome !== status.detected_sumo_home && (
                 <button
                   type="button"
                   onClick={() => setSumoHome(status.detected_sumo_home!)}
-                  className="text-[11px] text-sky-400 hover:text-sky-300 transition-colors"
+                  className="dsm-link-btn"
                 >
                   Use detected
                 </button>
               )}
             </div>
-            <div className="flex gap-2">
+            <div className="dsm-input-row">
               <input
                 type="text"
                 value={sumoHome}
                 onChange={(e) => setSumoHome(e.target.value)}
                 placeholder="/Library/Frameworks/EclipseSUMO.framework/Versions/Current/EclipseSUMO/share/sumo"
-                className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600 focus:border-sky-500 focus:outline-none"
+                className="dsm-input"
                 required
               />
               <button
                 type="button"
                 onClick={handleBrowseSumo}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 transition-colors"
+                className="dsm-browse-btn"
               >
-                <FolderOpen className="w-3.5 h-3.5" />
+                <FolderOpen size={14} />
                 Browse
               </button>
             </div>
-            <p className="text-[11px] text-slate-500">
-              Path to Eclipse SUMO&apos;s <code className="text-slate-400">share/sumo</code> (or
-              Windows <code className="text-slate-400">Eclipse\Sumo</code>) folder.
+            <p className="dsm-hint">
+              Path to Eclipse SUMO&apos;s <code className="dsm-code">share/sumo</code> (or
+              Windows <code className="dsm-code">Eclipse\Sumo</code>) folder.
             </p>
           </div>
 
-          <div className="flex items-center justify-end gap-3 pt-2 border-t border-slate-800">
+          <div className="dsm-footer">
             {canClose && (
               <button
                 type="button"
                 onClick={onClose}
-                className="rounded-lg border border-slate-700 px-4 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800 transition-colors"
+                className="dsm-cancel-btn"
               >
                 Cancel
               </button>
@@ -206,16 +199,16 @@ export const DesktopSetupModal: React.FC<DesktopSetupModalProps> = ({
             <button
               type="submit"
               disabled={isStarting}
-              className="inline-flex items-center gap-2 rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-60 transition-colors"
+              className="dsm-submit-btn"
             >
               {isStarting ? (
                 <>
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <Loader2 size={14} className="dsm-spin" />
                   Starting Backend...
                 </>
               ) : (
                 <>
-                  <Play className="w-3.5 h-3.5" />
+                  <Play size={14} fill="currentColor" />
                   Save &amp; Start Backend
                 </>
               )}

@@ -1,0 +1,270 @@
+.dsm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background-color: rgba(2, 6, 23, 0.78);
+  backdrop-filter: blur(6px);
+  font-family: var(--font-sans);
+}
+
+.dsm-card {
+  width: 100%;
+  max-width: 580px;
+  border-radius: 14px;
+  border: 1px solid #334155;
+  background-color: #0f172a;
+  color: #f1f5f9;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+}
+
+.dsm-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 22px;
+  border-bottom: 1px solid #1e293b;
+}
+
+.dsm-header-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.dsm-icon-box {
+  width: 38px;
+  height: 38px;
+  border-radius: 9px;
+  background-color: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  color: #38bdf8;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.dsm-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: #f8fafc;
+  margin: 0;
+}
+
+.dsm-subtitle {
+  font-size: 12px;
+  color: #94a3b8;
+  margin: 2px 0 0;
+}
+
+.dsm-close-btn {
+  padding: 6px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.dsm-close-btn:hover {
+  background-color: #1e293b;
+  color: #f1f5f9;
+}
+
+.dsm-form {
+  padding: 20px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.dsm-banner-ok {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 9px;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  background-color: rgba(16, 185, 129, 0.12);
+  color: #6ee7b7;
+  font-size: 12px;
+}
+
+.dsm-banner-err {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 9px;
+  border: 1px solid rgba(244, 63, 94, 0.45);
+  background-color: rgba(244, 63, 94, 0.12);
+  color: #fecdd3;
+  font-size: 12px;
+}
+
+.dsm-err-pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-all;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.dsm-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dsm-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.dsm-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #cbd5e1;
+}
+
+.dsm-link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: #38bdf8;
+  cursor: pointer;
+}
+
+.dsm-link-btn:hover {
+  color: #7dd3fc;
+}
+
+.dsm-input-row {
+  display: flex;
+  gap: 8px;
+}
+
+.dsm-input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid #334155;
+  background-color: #020617;
+  color: #f8fafc;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  outline: none;
+}
+
+.dsm-input:focus {
+  border-color: #38bdf8;
+}
+
+.dsm-input::placeholder {
+  color: #475569;
+}
+
+.dsm-browse-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 13px;
+  border-radius: 8px;
+  border: 1px solid #334155;
+  background-color: #1e293b;
+  color: #e2e8f0;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.dsm-browse-btn:hover {
+  background-color: #334155;
+}
+
+.dsm-hint {
+  margin: 0;
+  font-size: 11px;
+  color: #64748b;
+  line-height: 1.45;
+}
+
+.dsm-code {
+  font-family: var(--font-mono);
+  color: #94a3b8;
+}
+
+.dsm-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding-top: 14px;
+  border-top: 1px solid #1e293b;
+}
+
+.dsm-cancel-btn {
+  padding: 8px 16px;
+  border-radius: 8px;
+  border: 1px solid #334155;
+  background-color: transparent;
+  color: #cbd5e1;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.dsm-cancel-btn:hover {
+  background-color: #1e293b;
+}
+
+.dsm-submit-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 16px;
+  border-radius: 8px;
+  border: none;
+  background-color: #38bdf8;
+  color: #020617;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.dsm-submit-btn:hover:not(:disabled) {
+  background-color: #7dd3fc;
+}
+
+.dsm-submit-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+@keyframes dsm-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.dsm-spin {
+  animation: dsm-spin 1s linear infinite;
+}

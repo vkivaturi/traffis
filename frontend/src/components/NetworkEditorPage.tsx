@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import type {
   BendPoint,
+  DrivingStyle,
   EditorSelection,
   EditorTool,
   FlowDef,
@@ -56,6 +57,66 @@ interface NetworkEditorPageProps {
 }
 
 const GRID_STEP_M = 10;
+
+const VEHICLE_TYPE_CATALOG: { id: string; label: string; color: string }[] = [
+  { id: 'car', label: 'Car', color: '#38bdf8' },
+  { id: 'motorcycle', label: 'Motorcycle', color: '#f59e0b' },
+  { id: 'auto_rickshaw', label: 'Auto-Rickshaw', color: '#facc15' },
+  { id: 'van', label: 'Van', color: '#a78bfa' },
+  { id: 'truck', label: 'Truck', color: '#94a3b8' },
+  { id: 'sports', label: 'Sports Car', color: '#f43f5e' },
+];
+
+const DRIVING_STYLES: { id: DrivingStyle; label: string; desc: string; color: string }[] = [
+  {
+    id: 'very_disciplined',
+    label: 'Very Disciplined',
+    desc: 'Large gaps (3m), strict lane discipline, 1.5s headway, full yielding.',
+    color: '#10b981',
+  },
+  {
+    id: 'disciplined',
+    label: 'Disciplined',
+    desc: 'Polite lane changes, steady speeds, cautious gap acceptance.',
+    color: '#34d399',
+  },
+  {
+    id: 'normal',
+    label: 'Normal',
+    desc: 'Balanced everyday urban driving behaviour.',
+    color: '#38bdf8',
+  },
+  {
+    id: 'aggressive',
+    label: 'Aggressive',
+    desc: 'Tight gaps (1m), impatient drivers, assertive merges, faster speeds.',
+    color: '#f59e0b',
+  },
+  {
+    id: 'chaotic',
+    label: 'Absolutely Chaotic',
+    desc: 'Sub-lane weaving (SL2015), minimal gaps (0.4m), pushy overtakes, ignoring right-of-way.',
+    color: '#f43f5e',
+  },
+];
+
+function normalizeVehicleMix(mix: Record<string, number>): Record<string, number> {
+  const entries = Object.entries(mix).filter(([, v]) => v > 0);
+  if (entries.length === 0) return { car: 1.0 };
+  const total = entries.reduce((sum, [, v]) => sum + v, 0);
+  const out: Record<string, number> = {};
+  let running = 0;
+  entries.forEach(([k, v], idx) => {
+    if (idx === entries.length - 1) {
+      out[k] = Math.max(0.01, Math.round((1 - running) * 1000) / 1000);
+    } else {
+      const share = Math.round((v / total) * 1000) / 1000;
+      out[k] = share;
+      running += share;
+    }
+  });
+  return out;
+}
 
 function createBlankProject(id = 'my_network', name = 'My Network'): NetworkProject {
   return {
@@ -2035,6 +2096,189 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                       className="ne-input ne-input-full ne-mono"
                     />
                   </label>
+                </div>
+
+                {/* Driving Behaviour Spectrum */}
+                <div className="ne-subtle-divider">
+                  {(() => {
+                    const currentStyle: DrivingStyle = project.settings.driving_style ?? 'normal';
+                    const styleIdx = Math.max(
+                      0,
+                      DRIVING_STYLES.findIndex((s) => s.id === currentStyle)
+                    );
+                    const meta = DRIVING_STYLES[styleIdx];
+                    return (
+                      <>
+                        <div className="ne-section-head">
+                          <span style={{ fontSize: '12px', fontWeight: 600, color: '#cbd5e1' }}>
+                            Driving Behaviour
+                          </span>
+                          <span style={{ fontSize: '11px', fontWeight: 700, color: meta.color }}>
+                            {meta.label}
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={DRIVING_STYLES.length - 1}
+                          step={1}
+                          value={styleIdx}
+                          onChange={(e) => {
+                            const nextStyle = DRIVING_STYLES[Number(e.target.value)]?.id ?? 'normal';
+                            commitProject((prev) => ({
+                              ...prev,
+                              settings: { ...prev.settings, driving_style: nextStyle },
+                            }));
+                          }}
+                          style={{ width: '100%' }}
+                        />
+                        <div
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            fontSize: '10px',
+                            color: '#64748b',
+                          }}
+                        >
+                          <span>Very Disciplined</span>
+                          <span>Chaotic</span>
+                        </div>
+                        <div style={{ fontSize: '11px', color: '#94a3b8', lineHeight: 1.35 }}>
+                          {meta.desc}
+                        </div>
+                      </>
+                    );
+                  })()}
+                </div>
+
+                {/* Vehicle Types & Ratios */}
+                <div className="ne-subtle-divider">
+                  {(() => {
+                    const mix = project.demand.vehicle_mix;
+                    const enabledIds = Object.keys(mix).filter((k) => (mix[k] ?? 0) > 0);
+                    const totalPct = Math.round(
+                      Object.values(mix).reduce((acc, v) => acc + (v || 0), 0) * 100
+                    );
+
+                    const toggleVehicle = (vid: string, checked: boolean) => {
+                      if (!checked && enabledIds.length <= 1) return;
+                      const next: Record<string, number> = { ...mix };
+                      if (checked) {
+                        next[vid] = 0.15;
+                      } else {
+                        delete next[vid];
+                      }
+                      const normalized = normalizeVehicleMix(next);
+                      commitProject((prev) => ({
+                        ...prev,
+                        demand: { ...prev.demand, vehicle_mix: normalized },
+                      }));
+                    };
+
+                    const updateVehiclePct = (vid: string, pct: number) => {
+                      const clamped = Math.max(1, Math.min(100, pct));
+                      const newShare = clamped / 100;
+                      const others = enabledIds.filter((k) => k !== vid);
+                      const next: Record<string, number> = {};
+                      if (others.length === 0) {
+                        next[vid] = 1.0;
+                      } else {
+                        next[vid] = newShare;
+                        const remaining = Math.max(0.01, 1 - newShare);
+                        const otherSum = others.reduce((s, k) => s + (mix[k] || 0), 0) || others.length;
+                        for (const k of others) {
+                          next[k] = remaining * ((mix[k] || 1) / otherSum);
+                        }
+                      }
+                      const normalized = normalizeVehicleMix(next);
+                      commitProject((prev) => ({
+                        ...prev,
+                        demand: { ...prev.demand, vehicle_mix: normalized },
+                      }));
+                    };
+
+                    return (
+                      <>
+                        <div className="ne-section-head">
+                          <span style={{ fontSize: '12px', fontWeight: 600, color: '#cbd5e1' }}>
+                            Vehicle Mix
+                          </span>
+                          <span
+                            className="ne-mono"
+                            style={{
+                              fontSize: '11px',
+                              color: Math.abs(totalPct - 100) <= 1 ? '#6ee7b7' : '#fda4af',
+                            }}
+                          >
+                            {totalPct}%
+                          </span>
+                        </div>
+
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                          {VEHICLE_TYPE_CATALOG.map((vt) => {
+                            const isEnabled = (mix[vt.id] ?? 0) > 0;
+                            const pct = Math.round((mix[vt.id] ?? 0) * 100);
+                            return (
+                              <div
+                                key={vt.id}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '7px',
+                                  padding: '5px 7px',
+                                  borderRadius: '7px',
+                                  border: '1px solid #1e293b',
+                                  backgroundColor: isEnabled ? '#0b1120' : 'rgba(11, 17, 32, 0.4)',
+                                  opacity: isEnabled ? 1 : 0.65,
+                                }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={isEnabled}
+                                  disabled={isEnabled && enabledIds.length <= 1}
+                                  onChange={(e) => toggleVehicle(vt.id, e.target.checked)}
+                                />
+                                <span
+                                  style={{
+                                    width: '8px',
+                                    height: '8px',
+                                    borderRadius: '50%',
+                                    backgroundColor: vt.color,
+                                    flexShrink: 0,
+                                  }}
+                                />
+                                <span style={{ fontSize: '11px', color: '#e2e8f0', width: '84px' }}>
+                                  {vt.label}
+                                </span>
+                                {isEnabled ? (
+                                  <>
+                                    <input
+                                      type="range"
+                                      min={1}
+                                      max={100}
+                                      value={pct}
+                                      onChange={(e) => updateVehiclePct(vt.id, Number(e.target.value))}
+                                      style={{ flex: 1, minWidth: '50px' }}
+                                    />
+                                    <span
+                                      className="ne-mono"
+                                      style={{ fontSize: '11px', color: '#7dd3fc', width: '34px', textAlign: 'right' }}
+                                    >
+                                      {pct}%
+                                    </span>
+                                  </>
+                                ) : (
+                                  <span style={{ fontSize: '10px', color: '#64748b', marginLeft: 'auto' }}>
+                                    Off
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </>
+                    );
+                  })()}
                 </div>
 
                 {/* Quick O-D Flows Section */}

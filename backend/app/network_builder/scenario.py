@@ -189,6 +189,11 @@ class UserNetworkScenario(BaseScenario):
         """Validate & compile `network.json` (cached by hash) before SUMO starts/resets."""
         self.ensure_compiled(force=False)
 
+    def extra_sumo_args(self) -> List[str]:
+        if self.project.settings.driving_style == "chaotic":
+            return ["--lateral-resolution", "0.8"]
+        return []
+
     # ------------------------------------------------------------------ #
     # Metadata & Geometry
     # ------------------------------------------------------------------ #

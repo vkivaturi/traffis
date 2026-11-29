@@ -17,6 +17,7 @@ from xml.sax.saxutils import quoteattr
 from ..config import resolve_sumo_binary, settings
 from .schema import (
     BUILTIN_VTYPES,
+    DRIVING_STYLE_PROFILES,
     NetworkProject,
     ObstacleDef,
     RoadDef,
@@ -35,7 +36,7 @@ from .schema import (
 
 logger = logging.getLogger("network_compiler")
 
-COMPILER_VERSION = "3"
+COMPILER_VERSION = "4"
 
 
 def write_text_safe(path: Path, content: str) -> None:
@@ -690,10 +691,11 @@ def _write_rou_xml(
         '    <vTypeDistribution id="user_mix">',
     ]
 
+    style_attrs = DRIVING_STYLE_PROFILES.get(project.settings.driving_style, DRIVING_STYLE_PROFILES["normal"])
     for vid, share in project.demand.vehicle_mix.items():
         if share <= 0:
             continue
-        attrs = {"probability": f"{share:.4f}", **BUILTIN_VTYPES[vid]}
+        attrs = {"probability": f"{share:.4f}", **BUILTIN_VTYPES[vid], **style_attrs}
         attr_str = " ".join(f"{k}={quoteattr(v)}" for k, v in attrs.items())
         lines.append(f'        <vType id={quoteattr(vid)} {attr_str}/>')
     lines.append("    </vTypeDistribution>")

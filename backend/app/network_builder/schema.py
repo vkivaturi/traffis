@@ -81,12 +81,93 @@ BUILTIN_VTYPES: Dict[str, Dict[str, str]] = {
 }
 
 
+DrivingStyle = Literal["very_disciplined", "disciplined", "normal", "aggressive", "chaotic"]
+
+DRIVING_STYLE_PROFILES: Dict[str, Dict[str, str]] = {
+    "very_disciplined": {
+        "laneChangeModel": "LC2013",
+        "sigma": "0.1",
+        "tau": "1.5",
+        "minGap": "3.0",
+        "impatience": "0.0",
+        "speedFactor": "0.95",
+        "speedDev": "0.03",
+        "lcStrategic": "1.5",
+        "lcCooperative": "1.0",
+        "lcAssertive": "0.5",
+        "lcKeepRight": "1.0",
+        "jmIgnoreFoeProb": "0.0",
+        "jmTimegapMinor": "5.0",
+    },
+    "disciplined": {
+        "laneChangeModel": "LC2013",
+        "sigma": "0.3",
+        "tau": "1.2",
+        "minGap": "2.5",
+        "impatience": "0.1",
+        "speedFactor": "1.0",
+        "speedDev": "0.06",
+        "lcStrategic": "1.2",
+        "lcCooperative": "0.9",
+        "lcAssertive": "0.8",
+        "jmIgnoreFoeProb": "0.0",
+        "jmTimegapMinor": "4.0",
+    },
+    "normal": {
+        "laneChangeModel": "LC2013",
+        "sigma": "0.5",
+        "tau": "1.0",
+        "minGap": "2.0",
+        "impatience": "0.3",
+        "speedFactor": "1.0",
+        "speedDev": "0.10",
+        "lcStrategic": "1.0",
+        "lcCooperative": "0.7",
+        "lcAssertive": "1.0",
+        "jmIgnoreFoeProb": "0.05",
+        "jmTimegapMinor": "3.0",
+    },
+    "aggressive": {
+        "laneChangeModel": "LC2013",
+        "sigma": "0.7",
+        "tau": "0.7",
+        "minGap": "1.0",
+        "impatience": "0.8",
+        "speedFactor": "1.12",
+        "speedDev": "0.15",
+        "lcStrategic": "1.5",
+        "lcCooperative": "0.3",
+        "lcAssertive": "2.5",
+        "jmIgnoreFoeProb": "0.25",
+        "jmTimegapMinor": "1.8",
+    },
+    "chaotic": {
+        "laneChangeModel": "SL2015",
+        "sigma": "0.9",
+        "tau": "0.4",
+        "minGap": "0.4",
+        "impatience": "1.0",
+        "speedFactor": "1.25",
+        "speedDev": "0.22",
+        "lcStrategic": "2.0",
+        "lcCooperative": "0.0",
+        "lcAssertive": "5.0",
+        "lcPushy": "1.0",
+        "lcSublane": "2.0",
+        "lcOvertakeRight": "1.0",
+        "jmIgnoreFoeProb": "0.55",
+        "jmTimegapMinor": "0.8",
+    },
+}
+
+
 class NetworkSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     drive_side: Literal["left", "right"] = "left"
     default_speed_kmh: float = Field(default=50.0, ge=5.0, le=150.0)
     lane_width_m: float = Field(default=3.2, ge=2.0, le=5.0)
+    driving_style: DrivingStyle = "normal"
 
 
 class JunctionDef(BaseModel):

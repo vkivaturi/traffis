@@ -1,6 +1,12 @@
 import type { NetworkGeometry } from './simulation';
 
 export type DriveSide = 'left' | 'right';
+export type DrivingStyle =
+  | 'very_disciplined'
+  | 'disciplined'
+  | 'normal'
+  | 'aggressive'
+  | 'chaotic';
 export type JunctionType = 'priority' | 'right_before_left' | 'allway_stop' | 'traffic_light';
 export type ObstacleKind = 'blockage' | 'lane_closure';
 export type RoadDirection = 'forward' | 'backward';
@@ -19,6 +25,7 @@ export interface NetworkSettings {
   drive_side: DriveSide;
   default_speed_kmh: number;
   lane_width_m: number;
+  driving_style?: DrivingStyle;
 }
 
 export interface JunctionDef {
