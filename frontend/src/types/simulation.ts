@@ -199,6 +199,16 @@ export interface MapCallout {
   align?: CanvasTextAlign;
 }
 
+export interface LandmarkBox {
+  id: string;
+  text: string;
+  x: number;
+  y: number;
+  width_m: number;
+  height_m: number;
+  color: string;
+}
+
 export interface RoundaboutInfo {
   x: number;
   y: number;
@@ -224,6 +234,8 @@ export interface NetworkGeometry {
   centre_lines: CentreLine[];
   labels: ArmLabel[];
   callouts?: MapCallout[];
+  landmarks?: LandmarkBox[];
+  title?: string | null;
   roundabout?: RoundaboutInfo | null;
   yield_lanes: string[];
   signal_heads?: SignalHead[];

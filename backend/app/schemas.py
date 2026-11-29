@@ -160,6 +160,15 @@ class MapCallout(BaseModel):
     y: float
     align: str = "center"  # canvas textAlign
 
+class LandmarkBox(BaseModel):
+    id: str
+    text: str
+    x: float
+    y: float
+    width_m: float = 60.0
+    height_m: float = 30.0
+    color: str = "#334155"
+
 class RoundaboutInfo(BaseModel):
     x: float
     y: float
@@ -185,6 +194,8 @@ class NetworkGeometry(BaseModel):
     centre_lines: List[CentreLine] = []
     labels: List[ArmLabel] = []
     callouts: List[MapCallout] = []
+    landmarks: List[LandmarkBox] = []
+    title: Optional[str] = None
     roundabout: Optional[RoundaboutInfo] = None
     yield_lanes: List[str] = []  # lanes whose downstream end gives way (ring entries, slip merge, U-turn)
     signal_heads: List[SignalHead] = []  # signalised stop lines (e.g. optional GNT roundabout signals)

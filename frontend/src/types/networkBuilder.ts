@@ -18,7 +18,16 @@ export interface UTurnDef {
   direction: UTurnDirection;
   lanes: number;
   position_m?: number | null;
-  vehs_per_hour?: number;
+}
+
+export interface LandmarkDef {
+  id: string;
+  text: string;
+  x: number;
+  y: number;
+  width_m: number;
+  height_m: number;
+  color: string;
 }
 
 export interface NetworkSettings {
@@ -90,6 +99,7 @@ export interface NetworkProject {
   schema_version: 1;
   id: string;
   name: string;
+  title?: string;
   description: string;
   settings: NetworkSettings;
   junctions: JunctionDef[];
@@ -97,6 +107,7 @@ export interface NetworkProject {
   signals: SignalPlanDef[];
   demand: DemandDef;
   obstacles: ObstacleDef[];
+  landmarks?: LandmarkDef[];
 }
 
 export interface NetworkRecord {
@@ -134,10 +145,11 @@ export interface SaveNetworkResponse {
   project: NetworkProject;
 }
 
-export type EditorTool = 'select' | 'junction' | 'road' | 'shape_point' | 'delete';
+export type EditorTool = 'select' | 'junction' | 'road' | 'shape_point' | 'landmark' | 'delete';
 
 export type EditorSelection =
   | { kind: 'junction'; id: string }
   | { kind: 'road'; id: string }
   | { kind: 'shape_point'; roadId: string; index: number }
+  | { kind: 'landmark'; id: string }
   | null;

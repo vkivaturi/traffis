@@ -1495,6 +1495,60 @@ export const CanvasView: React.FC<CanvasViewProps> = ({
         ctx.roundRect(-vLenPx / 2 + 2, -vWidPx / 2 + 3, vLenPx, vWidPx, Math.min(4, vWidPx / 2));
         ctx.fill();
 
+        // Road obstacle / lane blockage barrier (orange-and-white hazard stripes + safety cones)
+        if (vid.startsWith('obs_')) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.roundRect(-vLenPx / 2, -vWidPx / 2, vLenPx, vWidPx, 2);
+          ctx.fillStyle = '#f97316';
+          ctx.fill();
+          ctx.clip();
+
+          // Diagonal white hazard stripes
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+          ctx.lineWidth = Math.max(2, vWidPx * 0.28);
+          const step = Math.max(6, vWidPx * 0.85);
+          for (let sxOff = -vLenPx; sxOff <= vLenPx; sxOff += step) {
+            ctx.beginPath();
+            ctx.moveTo(sxOff, -vWidPx);
+            ctx.lineTo(sxOff + vWidPx, vWidPx);
+            ctx.stroke();
+          }
+          ctx.restore();
+
+          // Dark border around barrier
+          ctx.strokeStyle = '#7c2d12';
+          ctx.lineWidth = 1.25;
+          ctx.beginPath();
+          ctx.roundRect(-vLenPx / 2, -vWidPx / 2, vLenPx, vWidPx, 2);
+          ctx.stroke();
+
+          // Four corner safety cones
+          if (zoom > 1.5) {
+            const coneR = Math.max(1.8, Math.min(3.5, vWidPx * 0.22));
+            const cxOff = vLenPx / 2 - coneR * 0.5;
+            const cyOff = vWidPx / 2 - coneR * 0.5;
+            for (const [kx, ky] of [
+              [-cxOff, -cyOff],
+              [cxOff, -cyOff],
+              [-cxOff, cyOff],
+              [cxOff, cyOff],
+            ]) {
+              ctx.fillStyle = '#fb923c';
+              ctx.strokeStyle = '#ffffff';
+              ctx.lineWidth = 0.8;
+              ctx.beginPath();
+              ctx.arc(kx, ky, coneR, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+            }
+          }
+
+          ctx.restore();
+          ctx.restore();
+          return;
+        }
+
         if (v.type === 'motorcycle' || v.type === 'auto_rickshaw') {
           const draw = v.type === 'motorcycle' ? drawMotorcycle : drawAutoRickshaw;
           draw(ctx, vLenPx, vWidPx, v.color || '#38bdf8', zoom > 3);
@@ -1959,6 +2013,36 @@ export const CanvasView: React.FC<CanvasViewProps> = ({
           >
             East (1000m)
           </button>
+        </div>
+      )}
+
+      {/* Configurable Simulation Title Banner */}
+      {networkInfo?.geometry?.title && (
+        <div
+          style={{
+            position: 'absolute',
+            top: '16px',
+            left: '50%',
+            transform: 'translateX(-50%)',
+            padding: '6px 18px',
+            borderRadius: '10px',
+            backgroundColor: 'rgba(15, 23, 42, 0.88)',
+            border: '1px solid rgba(148, 163, 184, 0.35)',
+            color: '#f8fafc',
+            fontSize: '0.92rem',
+            fontWeight: 700,
+            letterSpacing: '0.01em',
+            boxShadow: '0 4px 14px rgba(0, 0, 0, 0.25)',
+            pointerEvents: 'none',
+            zIndex: 12,
+            maxWidth: '60%',
+            textAlign: 'center',
+            whiteSpace: 'nowrap',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+          }}
+        >
+          {networkInfo.geometry.title}
         </div>
       )}
     </div>

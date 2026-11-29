@@ -177,7 +177,7 @@ class TestCompilerAndStore(unittest.TestCase):
 
     def test_driving_style_profiles_compile(self):
         for style, expected_token in (
-            ("very_disciplined", 'tau="1.5"'),
+            ("very_disciplined", 'tau="1.4"'),
             ("chaotic", 'laneChangeModel="SL2015"'),
         ):
             data = _minimal_valid_dict()
@@ -281,14 +281,24 @@ class TestHeadlessSumoSmoke(unittest.TestCase):
     def test_uturn_vehicles_actually_make_uturn_in_sumo(self):
         data = _minimal_valid_dict()
         data["id"] = "uturn_live"
-        data["roads"][0]["uturns"] = [
-            {"id": "ut1", "direction": "forward", "lanes": 1, "position_m": 100, "vehs_per_hour": 360}
+        data["title"] = "U-Turn & Landmark Study"
+        data["landmarks"] = [
+            {"id": "lm1", "text": "Tech Park", "x": 0, "y": 45, "width_m": 80, "height_m": 30, "color": "#334155"}
         ]
+        data["roads"][0]["uturns"] = [
+            {"id": "ut1", "direction": "forward", "lanes": 1, "position_m": 100}
+        ]
+        data["demand"]["flows"].append(
+            {"id": "A_uturn_A", "from": "A", "to": "A", "vehs_per_hour": 360}
+        )
         with tempfile.TemporaryDirectory() as tmp:
             net_json = Path(tmp) / "network.json"
             net_json.write_text(json.dumps(data), encoding="utf-8")
             scenario = UserNetworkScenario(net_json, build_dir=Path(tmp) / "build")
             scenario.reload_settings()
+            net_info = scenario.get_network_info()
+            self.assertEqual(net_info.geometry.title, "U-Turn & Landmark Study")
+            self.assertEqual(len(net_info.geometry.landmarks), 1)
 
             cmd = [
                 settings.SUMO_BINARY,
@@ -311,9 +321,9 @@ class TestHeadlessSumoSmoke(unittest.TestCase):
                     traci.simulationStep()
                     scenario.on_step()
                     for vid in traci.vehicle.getIDList():
-                        if vid.startswith("ut_") and traci.vehicle.getRoadID(vid) == "A_B_b_1":
+                        if vid.startswith("A_uturn_A") and traci.vehicle.getRoadID(vid) == "A_B_b_1":
                             saw_uturn_return = True
-                self.assertTrue(saw_uturn_return, "Expected U-turn vehicles to cross onto return edge A_B_b_1")
+                self.assertTrue(saw_uturn_return, "Expected O-D U-turn flow vehicles to cross onto return edge A_B_b_1")
             finally:
                 try:
                     traci.close(wait=False)

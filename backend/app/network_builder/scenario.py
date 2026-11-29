@@ -21,6 +21,7 @@ from ..schemas import (
     CentreLine,
     EntryQueue,
     JunctionMetrics,
+    LandmarkBox,
     MapCallout,
     NetworkGeometry,
     NetworkInfo,
@@ -278,6 +279,19 @@ class UserNetworkScenario(BaseScenario):
             for ln in geo.lanes
         ]
 
+        landmarks = [
+            LandmarkBox(
+                id=lm.id,
+                text=lm.text,
+                x=lm.x,
+                y=lm.y,
+                width_m=lm.width_m,
+                height_m=lm.height_m,
+                color=lm.color,
+            )
+            for lm in self.project.landmarks
+        ]
+
         self._network_info = NetworkInfo(
             scenario=self.get_metadata(),
             road_length=round(geo.total_edge_length, 1),
@@ -294,6 +308,8 @@ class UserNetworkScenario(BaseScenario):
                 centre_lines=centre_lines,
                 labels=labels,
                 callouts=callouts,
+                landmarks=landmarks,
+                title=self.project.title or None,
                 signal_heads=self._signal_heads,
                 bounds=self.bounds,
             ),
@@ -427,12 +443,12 @@ class UserNetworkScenario(BaseScenario):
                 self.depart_time[vid] = now
 
         for vid in traci.simulation.getArrivedIDList():
-            if vid.startswith("ut_"):
-                self.uturn_count += 1
             fid = self._flow_id_of(vid)
             if not fid:
                 continue
             orig, dest = self._flow_map[fid]
+            if orig == dest:
+                self.uturn_count += 1
             self.flow_arrived[fid] += 1
             self.outflow[dest] += 1
             t0 = self.depart_time.pop(vid, None)

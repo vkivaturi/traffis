@@ -87,59 +87,63 @@ DRIVING_STYLE_PROFILES: Dict[str, Dict[str, str]] = {
     "very_disciplined": {
         "laneChangeModel": "LC2013",
         "sigma": "0.1",
-        "tau": "1.5",
-        "minGap": "3.0",
-        "impatience": "0.0",
+        "tau": "1.4",
+        "minGap": "2.5",
+        "impatience": "0.1",
         "speedFactor": "0.95",
         "speedDev": "0.03",
-        "lcStrategic": "1.5",
+        "lcStrategic": "2.5",
         "lcCooperative": "1.0",
-        "lcAssertive": "0.5",
+        "lcAssertive": "1.6",
+        "lcTimeToImpatience": "3.0",
         "lcKeepRight": "1.0",
         "jmIgnoreFoeProb": "0.0",
-        "jmTimegapMinor": "5.0",
+        "jmTimegapMinor": "4.5",
     },
     "disciplined": {
         "laneChangeModel": "LC2013",
         "sigma": "0.3",
-        "tau": "1.2",
-        "minGap": "2.5",
-        "impatience": "0.1",
+        "tau": "1.1",
+        "minGap": "2.0",
+        "impatience": "0.2",
         "speedFactor": "1.0",
         "speedDev": "0.06",
-        "lcStrategic": "1.2",
-        "lcCooperative": "0.9",
-        "lcAssertive": "0.8",
+        "lcStrategic": "2.5",
+        "lcCooperative": "0.95",
+        "lcAssertive": "2.2",
+        "lcTimeToImpatience": "2.0",
         "jmIgnoreFoeProb": "0.0",
-        "jmTimegapMinor": "4.0",
+        "jmTimegapMinor": "3.5",
     },
     "normal": {
         "laneChangeModel": "LC2013",
         "sigma": "0.5",
-        "tau": "1.0",
-        "minGap": "2.0",
-        "impatience": "0.3",
+        "tau": "0.9",
+        "minGap": "1.6",
+        "impatience": "0.4",
         "speedFactor": "1.0",
         "speedDev": "0.10",
-        "lcStrategic": "1.0",
-        "lcCooperative": "0.7",
-        "lcAssertive": "1.0",
+        "lcStrategic": "2.5",
+        "lcCooperative": "0.85",
+        "lcAssertive": "2.8",
+        "lcTimeToImpatience": "1.5",
         "jmIgnoreFoeProb": "0.05",
-        "jmTimegapMinor": "3.0",
+        "jmTimegapMinor": "2.5",
     },
     "aggressive": {
         "laneChangeModel": "LC2013",
         "sigma": "0.7",
-        "tau": "0.7",
-        "minGap": "1.0",
+        "tau": "0.65",
+        "minGap": "0.9",
         "impatience": "0.8",
         "speedFactor": "1.12",
         "speedDev": "0.15",
-        "lcStrategic": "1.5",
-        "lcCooperative": "0.3",
-        "lcAssertive": "2.5",
+        "lcStrategic": "3.0",
+        "lcCooperative": "0.5",
+        "lcAssertive": "3.8",
+        "lcTimeToImpatience": "0.8",
         "jmIgnoreFoeProb": "0.25",
-        "jmTimegapMinor": "1.8",
+        "jmTimegapMinor": "1.6",
     },
     "chaotic": {
         "laneChangeModel": "SL2015",
@@ -149,9 +153,10 @@ DRIVING_STYLE_PROFILES: Dict[str, Dict[str, str]] = {
         "impatience": "1.0",
         "speedFactor": "1.25",
         "speedDev": "0.22",
-        "lcStrategic": "2.0",
-        "lcCooperative": "0.0",
+        "lcStrategic": "3.0",
+        "lcCooperative": "0.2",
         "lcAssertive": "5.0",
+        "lcTimeToImpatience": "0.3",
         "lcPushy": "1.0",
         "lcSublane": "2.0",
         "lcOvertakeRight": "1.0",
@@ -181,13 +186,24 @@ class JunctionDef(BaseModel):
 
 
 class UTurnDef(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     id: str
     direction: Literal["forward", "backward", "both"] = "forward"
     lanes: int = Field(default=1, ge=1, le=8)
     position_m: Optional[float] = Field(default=None, ge=0.0)
-    vehs_per_hour: float = Field(default=120.0, ge=0.0, le=5000.0)
+
+
+class LandmarkDef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    text: str = "Landmark"
+    x: float
+    y: float
+    width_m: float = Field(default=60.0, ge=5.0, le=500.0)
+    height_m: float = Field(default=30.0, ge=5.0, le=500.0)
+    color: str = "#334155"
 
 
 class RoadDef(BaseModel):
@@ -258,6 +274,7 @@ class NetworkProject(BaseModel):
     schema_version: Literal[1] = 1
     id: str
     name: str
+    title: str = ""
     description: str = ""
     settings: NetworkSettings = Field(default_factory=NetworkSettings)
     junctions: List[JunctionDef] = Field(default_factory=list)
@@ -265,6 +282,7 @@ class NetworkProject(BaseModel):
     signals: List[SignalPlanDef] = Field(default_factory=list)
     demand: DemandDef = Field(default_factory=DemandDef)
     obstacles: List[ObstacleDef] = Field(default_factory=list)
+    landmarks: List[LandmarkDef] = Field(default_factory=list)
 
 
 class ValidationIssue(BaseModel):

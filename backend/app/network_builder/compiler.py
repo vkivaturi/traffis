@@ -36,7 +36,7 @@ from .schema import (
 
 logger = logging.getLogger("network_compiler")
 
-COMPILER_VERSION = "4"
+COMPILER_VERSION = "7"
 
 
 def write_text_safe(path: Path, content: str) -> None:
@@ -117,6 +117,8 @@ class _ConnSpec:
     from_lane: int
     to_lane: int
     speed_ms: Optional[float] = None
+    pass_priority: bool = False
+    cont_pos: Optional[float] = None
 
 
 @dataclass
@@ -284,36 +286,27 @@ def _build_road_layout(project: NetworkProject) -> _RoadLayout:
             if ut.direction in ("forward", "both"):
                 for k in range(ut_lanes):
                     connections.append(
-                        _ConnSpec(f_in.id, b_out.id, r.lanes - 1 - k, r.lanes_back - 1 - k, speed_ms=8.33)
-                    )
-                if ut.vehs_per_hour > 0:
-                    # Route: enter forward from road start -> take U-turn -> exit backward to road start
-                    f_prefix = [e.id for e in fwd_list[: i + 1]]
-                    b_suffix = [e.id for e in bwd_list[num_subs - 1 - i :]]
-                    fid = f"ut_{r.id}_{ut.id}_f"
-                    uturn_flows.append(
-                        _UTurnFlowSpec(
-                            id=fid,
-                            route_id=f"r_{fid}",
-                            edges=f_prefix + b_suffix,
-                            vehs_per_hour=ut.vehs_per_hour,
+                        _ConnSpec(
+                            f_in.id,
+                            b_out.id,
+                            r.lanes - 1 - k,
+                            r.lanes_back - 1 - k,
+                            speed_ms=8.33,
+                            pass_priority=True,
+                            cont_pos=0.0,
                         )
                     )
             if ut.direction in ("backward", "both"):
                 for k in range(ut_lanes):
                     connections.append(
-                        _ConnSpec(b_in.id, f_out.id, r.lanes_back - 1 - k, r.lanes - 1 - k, speed_ms=8.33)
-                    )
-                if ut.vehs_per_hour > 0:
-                    b_prefix = [e.id for e in bwd_list[: num_subs - 1 - i]]
-                    f_suffix = [e.id for e in fwd_list[i + 1 :]]
-                    fid = f"ut_{r.id}_{ut.id}_b"
-                    uturn_flows.append(
-                        _UTurnFlowSpec(
-                            id=fid,
-                            route_id=f"r_{fid}",
-                            edges=b_prefix + f_suffix,
-                            vehs_per_hour=ut.vehs_per_hour,
+                        _ConnSpec(
+                            b_in.id,
+                            f_out.id,
+                            r.lanes_back - 1 - k,
+                            r.lanes - 1 - k,
+                            speed_ms=8.33,
+                            pass_priority=True,
+                            cont_pos=0.0,
                         )
                     )
 
@@ -407,9 +400,11 @@ def _write_con_xml(layout: _RoadLayout, path: Path) -> Optional[Path]:
     ]
     for c in layout.connections:
         spd = f' speed="{c.speed_ms:.2f}"' if c.speed_ms is not None else ""
+        pass_attr = ' pass="true"' if c.pass_priority else ""
+        cont_attr = f' contPos="{c.cont_pos:g}"' if c.cont_pos is not None else ""
         lines.append(
             f'    <connection from={quoteattr(c.from_edge)} to={quoteattr(c.to_edge)} '
-            f'fromLane="{c.from_lane}" toLane="{c.to_lane}"{spd}/>'
+            f'fromLane="{c.from_lane}" toLane="{c.to_lane}"{spd}{pass_attr}{cont_attr}/>'
         )
     lines.append("</connections>")
     write_text_safe(path, "\n".join(lines) + "\n")

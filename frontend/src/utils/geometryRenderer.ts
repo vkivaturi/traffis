@@ -98,6 +98,36 @@ export const renderGeometryNetwork = (
   ctx.lineJoin = 'round';
   ctx.lineCap = 'butt';
 
+  // 0. Rectangular Landmark Boxes (rendered beneath roads)
+  if (geo.landmarks && geo.landmarks.length > 0) {
+    for (const lm of geo.landmarks) {
+      const wPx = lm.width_m * zoom;
+      const hPx = lm.height_m * zoom;
+      const left = sx(lm.x) - wPx / 2;
+      const top = sy(lm.y) - hPx / 2;
+      ctx.save();
+      ctx.fillStyle = lm.color || '#334155';
+      ctx.globalAlpha = 0.85;
+      ctx.beginPath();
+      ctx.roundRect(left, top, wPx, hPx, Math.max(4, Math.min(12, 2.5 * zoom)));
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+      ctx.lineWidth = Math.max(1, 0.3 * zoom);
+      ctx.stroke();
+
+      if (lm.text && wPx > 24 && hPx > 14) {
+        const fontSize = Math.max(10, Math.min(18, 3.8 * zoom));
+        ctx.font = `700 ${fontSize}px Inter, system-ui, sans-serif`;
+        ctx.fillStyle = '#f8fafc';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(lm.text, sx(lm.x), sy(lm.y), Math.max(10, wPx - 10));
+      }
+      ctx.restore();
+    }
+  }
+
   // 1. Shoulders / embankment under every lane
   ctx.strokeStyle = SHOULDER;
   for (const ln of geo.lanes) {

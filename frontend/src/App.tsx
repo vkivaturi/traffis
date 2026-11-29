@@ -273,11 +273,15 @@ export const App: React.FC = () => {
 
   // 2b. Self-Serve Network Editor View
   if (currentView === 'editor') {
+    const activeCustomNetId = currentScenarioId.startsWith('net_')
+      ? currentScenarioId.slice(4)
+      : null;
     return (
       <>
         <NetworkEditorPage
           onBackToSimulator={() => setCurrentView('simulator')}
           onRunScenario={handleRunFromEditor}
+          preferredNetworkId={activeCustomNetId}
         />
         {desktopSetupModal}
       </>

@@ -5,6 +5,7 @@ import {
   PlusCircle,
   Spline,
   Waypoints,
+  Square,
   Trash2,
   Undo2,
   Redo2,
@@ -14,6 +15,7 @@ import {
   Save,
   Play,
   FilePlus2,
+  Copy,
   Upload,
   Download,
   ZoomIn,
@@ -31,9 +33,13 @@ import type {
   FlowDef,
   JunctionDef,
   JunctionType,
+  LandmarkDef,
   NetworkProject,
   NetworkRecord,
+  ObstacleDef,
+  ObstacleKind,
   RoadDef,
+  RoadDirection,
   UTurnDef,
   UTurnDirection,
   ValidationIssue,
@@ -54,8 +60,10 @@ import './NetworkEditorPage.css';
 interface NetworkEditorPageProps {
   onBackToSimulator: () => void;
   onRunScenario: (scenarioId: string) => Promise<void> | void;
+  preferredNetworkId?: string | null;
 }
 
+const LAST_NETWORK_STORAGE_KEY = 'traffis_last_editor_network_id';
 const GRID_STEP_M = 10;
 
 const VEHICLE_TYPE_CATALOG: { id: string; label: string; color: string }[] = [
@@ -321,6 +329,7 @@ function computeNiceScaleMeters(zoom: number): { meters: number; pixels: number 
 export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
   onBackToSimulator,
   onRunScenario,
+  preferredNetworkId,
 }) => {
   // Saved networks list
   const [records, setRecords] = useState<NetworkRecord[]>([]);
@@ -357,6 +366,7 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
     | { mode: 'pan'; startX: number; startY: number; camX: number; camY: number }
     | { mode: 'junction'; id: string; moved: boolean; before: NetworkProject }
     | { mode: 'shape_point'; roadId: string; index: number; moved: boolean; before: NetworkProject }
+    | { mode: 'landmark'; id: string; offsetX: number; offsetY: number; moved: boolean; before: NetworkProject }
     | null
   >(null);
 
@@ -473,6 +483,11 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
         setWarnings([]);
         setPreviewGeometry(null);
         setStatusMessage(`Loaded '${loaded.name}'`);
+        try {
+          localStorage.setItem(LAST_NETWORK_STORAGE_KEY, loaded.id);
+        } catch {
+          // ignore storage errors
+        }
         fitToNetwork(loaded);
       } catch (e) {
         setStatusMessage(e instanceof Error ? e.message : String(e));
@@ -486,13 +501,23 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
     // oxlint-disable-next-line react/set-state-in-effect
     refreshRecords().then((list) => {
       if (!active || list.length === 0) return;
-      const preferred = list.find((r) => r.id === 'demo_corridor') ?? list[0];
+      let savedLastId: string | null = null;
+      try {
+        savedLastId = localStorage.getItem(LAST_NETWORK_STORAGE_KEY);
+      } catch {
+        savedLastId = null;
+      }
+      const preferred =
+        (preferredNetworkId ? list.find((r) => r.id === preferredNetworkId) : undefined) ??
+        (savedLastId ? list.find((r) => r.id === savedLastId) : undefined) ??
+        list.find((r) => r.id === 'demo_corridor') ??
+        list[0];
       void loadNetworkById(preferred.id);
     });
     return () => {
       active = false;
     };
-  }, [refreshRecords, loadNetworkById]);
+  }, [refreshRecords, loadNetworkById, preferredNetworkId]);
 
   // Coordinate conversions
   const screenToWorld = useCallback(
@@ -570,6 +595,12 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
           ),
         }));
         setSelection({ kind: 'road', id: target.roadId });
+      } else if (target.kind === 'landmark') {
+        commitProject((prev) => ({
+          ...prev,
+          landmarks: (prev.landmarks ?? []).filter((lm) => lm.id !== target.id),
+        }));
+        setSelection(null);
       }
     },
     [commitProject]
@@ -605,6 +636,9 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
         setTool('road');
       } else if (e.key === 'p' || e.key === 'P') {
         setTool('shape_point');
+        setRoadStartJunctionId(null);
+      } else if (e.key === 'l' || e.key === 'L') {
+        setTool('landmark');
         setRoadStartJunctionId(null);
       } else if (e.key === 'x' || e.key === 'X') {
         setTool('delete');
@@ -654,9 +688,19 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
       if (bestRoad) {
         return { kind: 'road' as const, ...bestRoad };
       }
+
+      // 4. Landmark rectangular boxes
+      for (const lm of [...(project.landmarks ?? [])].reverse()) {
+        if (
+          Math.abs(wx - lm.x) <= lm.width_m / 2 &&
+          Math.abs(wy - lm.y) <= lm.height_m / 2
+        ) {
+          return { kind: 'landmark' as const, id: lm.id };
+        }
+      }
       return null;
     },
-    [project.junctions, project.roads, junctionsById, camera.zoom]
+    [project.junctions, project.roads, project.landmarks, junctionsById, camera.zoom]
   );
 
   // Mouse handlers on canvas
@@ -735,12 +779,34 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
       return;
     }
 
+    if (tool === 'landmark') {
+      const existing = new Set((project.landmarks ?? []).map((lm) => lm.id));
+      const newId = nextUniqueId('lm_', existing);
+      const newLm: LandmarkDef = {
+        id: newId,
+        text: 'Landmark',
+        x: snapCoord(world.x),
+        y: snapCoord(world.y),
+        width_m: 60,
+        height_m: 30,
+        color: '#334155',
+      };
+      commitProject((prev) => ({
+        ...prev,
+        landmarks: [...(prev.landmarks ?? []), newLm],
+      }));
+      setSelection({ kind: 'landmark', id: newId });
+      setTool('select');
+      return;
+    }
+
     if (tool === 'delete') {
       if (hit) {
         if (hit.kind === 'junction') deleteElement({ kind: 'junction', id: hit.id });
         else if (hit.kind === 'road') deleteElement({ kind: 'road', id: hit.id });
         else if (hit.kind === 'shape_point')
           deleteElement({ kind: 'shape_point', roadId: hit.roadId, index: hit.index });
+        else if (hit.kind === 'landmark') deleteElement({ kind: 'landmark', id: hit.id });
       }
       return;
     }
@@ -760,6 +826,19 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
       };
     } else if (hit && hit.kind === 'road') {
       setSelection({ kind: 'road', id: hit.id });
+    } else if (hit && hit.kind === 'landmark') {
+      const lm = (project.landmarks ?? []).find((l) => l.id === hit.id);
+      setSelection({ kind: 'landmark', id: hit.id });
+      if (lm) {
+        dragRef.current = {
+          mode: 'landmark',
+          id: hit.id,
+          offsetX: world.x - lm.x,
+          offsetY: world.y - lm.y,
+          moved: false,
+          before: project,
+        };
+      }
     } else {
       setSelection(null);
       dragRef.current = { mode: 'pan', startX: e.clientX, startY: e.clientY, camX: camera.x, camY: camera.y };
@@ -808,6 +887,16 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
               : r
           ),
         }));
+      } else if (drag.mode === 'landmark') {
+        drag.moved = true;
+        const nx = snapCoord(world.x - drag.offsetX);
+        const ny = snapCoord(world.y - drag.offsetY);
+        setProject((prev) => ({
+          ...prev,
+          landmarks: (prev.landmarks ?? []).map((lm) =>
+            lm.id === drag.id ? { ...lm, x: nx, y: ny } : lm
+          ),
+        }));
       }
       return;
     }
@@ -819,7 +908,11 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
   const handleMouseUp = () => {
     const drag = dragRef.current;
     dragRef.current = null;
-    if (drag && (drag.mode === 'junction' || drag.mode === 'shape_point') && drag.moved) {
+    if (
+      drag &&
+      (drag.mode === 'junction' || drag.mode === 'shape_point' || drag.mode === 'landmark') &&
+      drag.moved
+    ) {
       setHistoryPast((past) => [...past.slice(-49), drag.before]);
       setHistoryFuture([]);
       setIsDirty(true);
@@ -885,6 +978,11 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
       setIsDirty(false);
       setIssues([]);
       setWarnings(saved.warnings);
+      try {
+        localStorage.setItem(LAST_NETWORK_STORAGE_KEY, saved.project.id);
+      } catch {
+        // ignore storage errors
+      }
       await refreshRecords();
       setStatusMessage(`Saved & compiled '${saved.project.name}' (${saved.scenario_id}).`);
       if (andRun) {
@@ -917,6 +1015,30 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
     setShowCompiledPreview(false);
     setStatusMessage(`Created draft '${blank.id}'.`);
     fitToNetwork(blank);
+  };
+
+  const handleDuplicateNetwork = () => {
+    const existing = new Set([...records.map((r) => r.id), project.id]);
+    const baseId = project.id.replace(/_copy\d*$/, '') || 'network';
+    let newId = `${baseId}_copy`;
+    let n = 2;
+    while (existing.has(newId)) {
+      newId = `${baseId}_copy${n}`;
+      n++;
+    }
+    const cloned: NetworkProject = JSON.parse(JSON.stringify(project));
+    cloned.id = newId;
+    cloned.name = `${project.name} (Copy)`;
+    setProject(cloned);
+    setHistoryPast([]);
+    setHistoryFuture([]);
+    setIsDirty(true);
+    setSelection(null);
+    setIssues([]);
+    setWarnings([]);
+    setPreviewGeometry(null);
+    setShowCompiledPreview(false);
+    setStatusMessage(`Duplicated as '${newId}'. Click Save to persist.`);
   };
 
   const handleExportJson = () => {
@@ -1071,6 +1193,36 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
       ctx.restore();
     }
 
+    // 2b. Landmark rectangular boxes
+    for (const lm of project.landmarks ?? []) {
+      const wPx = lm.width_m * camera.zoom;
+      const hPx = lm.height_m * camera.zoom;
+      const left = sx(lm.x) - wPx / 2;
+      const top = sy(lm.y) - hPx / 2;
+      const isSelected = selection?.kind === 'landmark' && selection.id === lm.id;
+
+      ctx.save();
+      ctx.fillStyle = lm.color || '#334155';
+      ctx.globalAlpha = 0.78;
+      ctx.beginPath();
+      ctx.roundRect(left, top, wPx, hPx, Math.max(4, Math.min(10, 2 * camera.zoom)));
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = isSelected ? '#38bdf8' : 'rgba(203, 213, 225, 0.45)';
+      ctx.lineWidth = isSelected ? 2.5 : 1.25;
+      ctx.stroke();
+
+      if (lm.text && wPx > 20 && hPx > 12) {
+        const fontSize = Math.max(10, Math.min(16, 3.6 * camera.zoom));
+        ctx.font = `700 ${fontSize}px Inter, system-ui, sans-serif`;
+        ctx.fillStyle = '#f8fafc';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(lm.text, sx(lm.x), sy(lm.y), Math.max(10, wPx - 10));
+      }
+      ctx.restore();
+    }
+
     // 3. Schematic roads
     for (const r of project.roads) {
       const pts = getRoadPolyline(r, junctionsById);
@@ -1145,6 +1297,34 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(arrow, usx, usy);
+      }
+
+      // Obstacle markers along the road
+      for (const obs of project.obstacles) {
+        if (obs.road !== r.id) continue;
+        const posM =
+          obs.kind === 'blockage' && obs.position_m != null
+            ? obs.direction === 'forward'
+              ? obs.position_m
+              : Math.max(0, totalRoadLen - obs.position_m)
+            : totalRoadLen / 2;
+        const [ox, oy] = pointAtDistance(pts, posM);
+        const osx = sx(ox);
+        const osy = sy(oy);
+
+        ctx.fillStyle = '#f97316';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.75;
+        ctx.beginPath();
+        ctx.roundRect(osx - 8, osy - 8, 16, 16, 4);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.font = '800 10px Inter, system-ui, sans-serif';
+        ctx.fillStyle = '#0f172a';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('!', osx, osy + 0.5);
       }
 
       // Midpoint label (name + lanes + length)
@@ -1273,6 +1453,11 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
       ? project.roads.find((r) => r.id === selection.roadId) ?? null
       : null;
 
+  const selectedLandmark =
+    selection?.kind === 'landmark'
+      ? (project.landmarks ?? []).find((lm) => lm.id === selection.id) ?? null
+      : null;
+
   const scaleBar = computeNiceScaleMeters(camera.zoom);
 
   return (
@@ -1308,6 +1493,15 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
           <button onClick={handleNewNetwork} className="ne-btn" title="Create new blank network">
             <FilePlus2 size={14} />
             New
+          </button>
+
+          <button
+            onClick={handleDuplicateNetwork}
+            className="ne-btn"
+            title="Duplicate the current network as a new editable copy"
+          >
+            <Copy size={14} />
+            Duplicate
           </button>
 
           <button
@@ -1402,6 +1596,7 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
               { id: 'junction', icon: PlusCircle, label: 'Add Junction (J)' },
               { id: 'road', icon: Spline, label: 'Draw Road (R)' },
               { id: 'shape_point', icon: Waypoints, label: 'Add Bend Point (P)' },
+              { id: 'landmark', icon: Square, label: 'Add Landmark Box (L)' },
               { id: 'delete', icon: Trash2, label: 'Delete Element (X)' },
             ] as const
           ).map((item) => {
@@ -1474,8 +1669,35 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                 ? `Drawing from '${roadStartJunctionId}' — click a second junction (Esc to cancel)`
                 : 'Click a starting junction to draw a road')}
             {tool === 'shape_point' && 'Click on any road segment to insert a curve/bend point'}
-            {tool === 'delete' && 'Click any junction, road, or bend point to delete it'}
+            {tool === 'landmark' && 'Click anywhere on the map to place a rectangular landmark box'}
+            {tool === 'delete' && 'Click any junction, road, bend point, or landmark to delete it'}
           </div>
+
+          {/* Top-center Simulation Title Preview */}
+          {project.title && (
+            <div
+              style={{
+                pointerEvents: 'none',
+                position: 'absolute',
+                top: '12px',
+                left: '50%',
+                transform: 'translateX(-50%)',
+                padding: '5px 16px',
+                borderRadius: '9px',
+                backgroundColor: 'rgba(15, 23, 42, 0.9)',
+                border: '1px solid rgba(56, 189, 248, 0.4)',
+                color: '#f8fafc',
+                fontSize: '13px',
+                fontWeight: 700,
+                maxWidth: '50%',
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {project.title}
+            </div>
+          )}
 
           {/* Bottom-left Scale Bar & Coordinates */}
           <div className="ne-scale-bar">
@@ -1856,7 +2078,6 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                             direction: 'forward',
                             lanes: 1,
                             position_m: Math.round(roadLen / 2),
-                            vehs_per_hour: 120,
                           };
                           commitProject((prev) => ({
                             ...prev,
@@ -1996,43 +2217,387 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                               />
                             </label>
                           </div>
-
-                          <label className="ne-field">
-                            <span className="ne-field-label">U-Turn Demand (veh/h)</span>
-                            <input
-                              type="number"
-                              min={0}
-                              max={5000}
-                              step={20}
-                              value={ut.vehs_per_hour ?? 120}
-                              onChange={(e) => {
-                                const vehs_per_hour = Math.max(0, Math.min(5000, Number(e.target.value) || 0));
-                                commitProject((prev) => ({
-                                  ...prev,
-                                  roads: prev.roads.map((r) =>
-                                    r.id === selectedRoad.id
-                                      ? {
-                                          ...r,
-                                          uturns: (r.uturns ?? []).map((u) =>
-                                            u.id === ut.id ? { ...u, vehs_per_hour } : u
-                                          ),
-                                        }
-                                      : r
-                                  ),
-                                }));
-                              }}
-                              className="ne-input ne-input-full ne-mono"
-                            />
-                          </label>
                         </div>
                       );
                     })}
+                    {(selectedRoad.uturns ?? []).length > 0 && (
+                      <div style={{ fontSize: '10px', color: '#94a3b8', lineHeight: 1.35 }}>
+                        Configure U-turn volume (veh/h) under <strong>Network Properties → O-D Flows</strong> using a same-origin flow (e.g. {selectedRoad.from} → {selectedRoad.from}).
+                      </div>
+                    )}
                   </div>
                 )}
+
+                {/* Road Obstacles (Lane Blockage & Lane Closure) */}
+                <div className="ne-subtle-divider">
+                  {(() => {
+                    const roadObstacles = project.obstacles.filter((o) => o.road === selectedRoad.id);
+                    const roadLen = polylineLength(getRoadPolyline(selectedRoad, junctionsById));
+                    return (
+                      <>
+                        <div className="ne-section-head">
+                          <span className="ne-field-label">
+                            Obstacles ({roadObstacles.length})
+                          </span>
+                          <button
+                            onClick={() => {
+                              const existing = new Set(project.obstacles.map((o) => o.id));
+                              const newObs: ObstacleDef = {
+                                id: nextUniqueId('obs_', existing),
+                                kind: 'blockage',
+                                road: selectedRoad.id,
+                                direction: 'forward',
+                                lane: 0,
+                                position_m: Math.max(10, Math.round(roadLen / 2)),
+                                length_m: 10,
+                                label: 'Road Blockage',
+                              };
+                              commitProject((prev) => ({
+                                ...prev,
+                                obstacles: [...prev.obstacles, newObs],
+                              }));
+                            }}
+                            className="ne-link-btn ne-link-sky"
+                          >
+                            <Plus size={12} />
+                            Add Obstacle
+                          </button>
+                        </div>
+
+                        {roadObstacles.map((obs) => {
+                          const maxLaneIdx = Math.max(
+                            0,
+                            (obs.direction === 'forward'
+                              ? selectedRoad.lanes
+                              : selectedRoad.lanes_back) - 1
+                          );
+                          return (
+                            <div
+                              key={obs.id}
+                              style={{
+                                padding: '8px',
+                                borderRadius: '7px',
+                                border: '1px solid #1e293b',
+                                backgroundColor: '#0b1120',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: '6px',
+                              }}
+                            >
+                              <div className="ne-section-head">
+                                <span style={{ fontSize: '11px', fontWeight: 600, color: '#fb923c' }}>
+                                  Obstacle · {obs.id}
+                                </span>
+                                <button
+                                  onClick={() =>
+                                    commitProject((prev) => ({
+                                      ...prev,
+                                      obstacles: prev.obstacles.filter((o) => o.id !== obs.id),
+                                    }))
+                                  }
+                                  className="ne-link-btn ne-link-rose"
+                                  title="Remove obstacle"
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </div>
+
+                              <label className="ne-field">
+                                <span className="ne-field-label">Type</span>
+                                <select
+                                  value={obs.kind}
+                                  onChange={(e) => {
+                                    const kind = e.target.value as ObstacleKind;
+                                    commitProject((prev) => ({
+                                      ...prev,
+                                      obstacles: prev.obstacles.map((o) =>
+                                        o.id === obs.id
+                                          ? {
+                                              ...o,
+                                              kind,
+                                              position_m:
+                                                kind === 'blockage'
+                                                  ? o.position_m ?? Math.max(10, Math.round(roadLen / 2))
+                                                  : null,
+                                              length_m: kind === 'blockage' ? o.length_m ?? 10 : null,
+                                            }
+                                          : o
+                                      ),
+                                    }));
+                                  }}
+                                  className="ne-select ne-select-full"
+                                >
+                                  <option value="blockage">Lane Blockage (traffic merges around)</option>
+                                  <option value="lane_closure">Full Lane Closure</option>
+                                </select>
+                              </label>
+
+                              <div className="ne-grid-2">
+                                <label className="ne-field">
+                                  <span className="ne-field-label">Direction</span>
+                                  <select
+                                    value={obs.direction}
+                                    onChange={(e) => {
+                                      const direction = e.target.value as RoadDirection;
+                                      const newMax = Math.max(
+                                        0,
+                                        (direction === 'forward'
+                                          ? selectedRoad.lanes
+                                          : selectedRoad.lanes_back) - 1
+                                      );
+                                      commitProject((prev) => ({
+                                        ...prev,
+                                        obstacles: prev.obstacles.map((o) =>
+                                          o.id === obs.id
+                                            ? { ...o, direction, lane: Math.min(o.lane, newMax) }
+                                            : o
+                                        ),
+                                      }));
+                                    }}
+                                    className="ne-select ne-select-full"
+                                  >
+                                    <option value="forward">
+                                      Forward ({selectedRoad.from}→{selectedRoad.to})
+                                    </option>
+                                    {selectedRoad.lanes_back > 0 && (
+                                      <option value="backward">
+                                        Backward ({selectedRoad.to}→{selectedRoad.from})
+                                      </option>
+                                    )}
+                                  </select>
+                                </label>
+
+                                <label className="ne-field">
+                                  <span className="ne-field-label">Lane (0=kerb)</span>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={maxLaneIdx}
+                                    value={obs.lane}
+                                    onChange={(e) => {
+                                      const lane = Math.max(0, Math.min(maxLaneIdx, Number(e.target.value) || 0));
+                                      commitProject((prev) => ({
+                                        ...prev,
+                                        obstacles: prev.obstacles.map((o) =>
+                                          o.id === obs.id ? { ...o, lane } : o
+                                        ),
+                                      }));
+                                    }}
+                                    className="ne-input ne-input-full ne-mono"
+                                  />
+                                </label>
+                              </div>
+
+                              {obs.kind === 'blockage' && (
+                                <div className="ne-grid-2">
+                                  <label className="ne-field">
+                                    <span className="ne-field-label">Position (m)</span>
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      max={Math.max(10, Math.round(roadLen - 5))}
+                                      value={obs.position_m ?? 0}
+                                      onChange={(e) => {
+                                        const position_m = Math.max(0, Number(e.target.value) || 0);
+                                        commitProject((prev) => ({
+                                          ...prev,
+                                          obstacles: prev.obstacles.map((o) =>
+                                            o.id === obs.id ? { ...o, position_m } : o
+                                          ),
+                                        }));
+                                      }}
+                                      className="ne-input ne-input-full ne-mono"
+                                    />
+                                  </label>
+                                  <label className="ne-field">
+                                    <span className="ne-field-label">Length (m)</span>
+                                    <input
+                                      type="number"
+                                      min={2}
+                                      max={100}
+                                      value={obs.length_m ?? 10}
+                                      onChange={(e) => {
+                                        const length_m = Math.max(2, Math.min(100, Number(e.target.value) || 10));
+                                        commitProject((prev) => ({
+                                          ...prev,
+                                          obstacles: prev.obstacles.map((o) =>
+                                            o.id === obs.id ? { ...o, length_m } : o
+                                          ),
+                                        }));
+                                      }}
+                                      className="ne-input ne-input-full ne-mono"
+                                    />
+                                  </label>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </>
+                    );
+                  })()}
+                </div>
+              </>
+            ) : selectedLandmark ? (
+              <>
+                <div className="ne-section-head">
+                  <span className="ne-section-title">Landmark · {selectedLandmark.id}</span>
+                  <button
+                    onClick={() => deleteElement({ kind: 'landmark', id: selectedLandmark.id })}
+                    className="ne-link-btn ne-link-rose"
+                  >
+                    <Trash2 size={13} />
+                    Delete
+                  </button>
+                </div>
+
+                <label className="ne-field">
+                  <span className="ne-field-label">Landmark Text</span>
+                  <input
+                    type="text"
+                    value={selectedLandmark.text}
+                    onChange={(e) => {
+                      const text = e.target.value;
+                      commitProject((prev) => ({
+                        ...prev,
+                        landmarks: (prev.landmarks ?? []).map((lm) =>
+                          lm.id === selectedLandmark.id ? { ...lm, text } : lm
+                        ),
+                      }));
+                    }}
+                    className="ne-input ne-input-full"
+                  />
+                </label>
+
+                <div className="ne-grid-2">
+                  <label className="ne-field">
+                    <span className="ne-field-label">Width (m)</span>
+                    <input
+                      type="number"
+                      min={5}
+                      max={500}
+                      value={selectedLandmark.width_m}
+                      onChange={(e) => {
+                        const width_m = Math.max(5, Math.min(500, Number(e.target.value) || 60));
+                        commitProject((prev) => ({
+                          ...prev,
+                          landmarks: (prev.landmarks ?? []).map((lm) =>
+                            lm.id === selectedLandmark.id ? { ...lm, width_m } : lm
+                          ),
+                        }));
+                      }}
+                      className="ne-input ne-input-full ne-mono"
+                    />
+                  </label>
+                  <label className="ne-field">
+                    <span className="ne-field-label">Height (m)</span>
+                    <input
+                      type="number"
+                      min={5}
+                      max={500}
+                      value={selectedLandmark.height_m}
+                      onChange={(e) => {
+                        const height_m = Math.max(5, Math.min(500, Number(e.target.value) || 30));
+                        commitProject((prev) => ({
+                          ...prev,
+                          landmarks: (prev.landmarks ?? []).map((lm) =>
+                            lm.id === selectedLandmark.id ? { ...lm, height_m } : lm
+                          ),
+                        }));
+                      }}
+                      className="ne-input ne-input-full ne-mono"
+                    />
+                  </label>
+                </div>
+
+                <div className="ne-grid-2">
+                  <label className="ne-field">
+                    <span className="ne-field-label">X (m)</span>
+                    <input
+                      type="number"
+                      value={selectedLandmark.x}
+                      onChange={(e) => {
+                        const x = Number(e.target.value);
+                        if (!Number.isFinite(x)) return;
+                        commitProject((prev) => ({
+                          ...prev,
+                          landmarks: (prev.landmarks ?? []).map((lm) =>
+                            lm.id === selectedLandmark.id ? { ...lm, x } : lm
+                          ),
+                        }));
+                      }}
+                      className="ne-input ne-input-full ne-mono"
+                    />
+                  </label>
+                  <label className="ne-field">
+                    <span className="ne-field-label">Y (m)</span>
+                    <input
+                      type="number"
+                      value={selectedLandmark.y}
+                      onChange={(e) => {
+                        const y = Number(e.target.value);
+                        if (!Number.isFinite(y)) return;
+                        commitProject((prev) => ({
+                          ...prev,
+                          landmarks: (prev.landmarks ?? []).map((lm) =>
+                            lm.id === selectedLandmark.id ? { ...lm, y } : lm
+                          ),
+                        }));
+                      }}
+                      className="ne-input ne-input-full ne-mono"
+                    />
+                  </label>
+                </div>
+
+                <label className="ne-field">
+                  <span className="ne-field-label">Box Color</span>
+                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                    {['#334155', '#1e3a5f', '#14532d', '#4c1d95', '#7c2d12', '#713f12'].map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        onClick={() =>
+                          commitProject((prev) => ({
+                            ...prev,
+                            landmarks: (prev.landmarks ?? []).map((lm) =>
+                              lm.id === selectedLandmark.id ? { ...lm, color: c } : lm
+                            ),
+                          }))
+                        }
+                        style={{
+                          width: '24px',
+                          height: '24px',
+                          borderRadius: '6px',
+                          backgroundColor: c,
+                          border:
+                            selectedLandmark.color === c
+                              ? '2px solid #38bdf8'
+                              : '1px solid #475569',
+                          cursor: 'pointer',
+                        }}
+                        title={c}
+                      />
+                    ))}
+                  </div>
+                </label>
               </>
             ) : (
               <>
                 <span className="ne-section-title">Network Properties</span>
+
+                <label className="ne-field">
+                  <span className="ne-field-label">Simulation Title (shown on map)</span>
+                  <input
+                    type="text"
+                    value={project.title ?? ''}
+                    placeholder="e.g. Morning Peak — U-Turn & Blockage Study"
+                    onChange={(e) => {
+                      const title = e.target.value;
+                      commitProject((prev) => ({ ...prev, title }));
+                    }}
+                    className="ne-input ne-input-full"
+                  />
+                </label>
 
                 <label className="ne-field">
                   <span className="ne-field-label">Network ID (alphanumeric + _)</span>
@@ -2378,6 +2943,22 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                           }}
                           title="Vehicles per hour"
                         />
+                        {flow.from === flow.to && (
+                          <span
+                            style={{
+                              fontSize: '9px',
+                              fontWeight: 700,
+                              color: '#fbbf24',
+                              backgroundColor: 'rgba(245, 158, 11, 0.16)',
+                              border: '1px solid rgba(245, 158, 11, 0.4)',
+                              borderRadius: '4px',
+                              padding: '1px 4px',
+                            }}
+                            title="Same-origin U-turn flow"
+                          >
+                            U
+                          </span>
+                        )}
                         <button
                           onClick={() =>
                             commitProject((prev) => ({
