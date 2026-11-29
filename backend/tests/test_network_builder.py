@@ -154,6 +154,39 @@ class TestCompilerAndStore(unittest.TestCase):
             self.assertTrue(res2.from_cache)
             self.assertEqual(res1.content_hash, res2.content_hash)
 
+    def test_bend_radius_median_and_uturn_compile(self):
+        data = _minimal_valid_dict()
+        data["id"] = "curved_uturn"
+        data["roads"][0]["points"] = [[0, 60, 25]]
+        data["roads"][0]["median_width_m"] = 4.0
+        data["roads"][0]["uturns"] = [
+            {"id": "ut1", "direction": "forward", "lanes": 1, "position_m": 100}
+        ]
+        project = NetworkProject.model_validate(data)
+        self.assertEqual(validate_network(project), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp)
+            res = compile_network(project, bdir)
+            self.assertTrue(res.net_file.is_file())
+            con_file = bdir / "curved_uturn.con.xml"
+            self.assertTrue(con_file.is_file())
+            con_xml = con_file.read_text(encoding="utf-8")
+            # Forward inner lane (1) connects to backward inner lane (1)
+            self.assertIn('from="A_B_f_0" to="A_B_b_1" fromLane="1" toLane="1"', con_xml)
+
+    def test_uturn_validation_rejects_oneway_and_excess_lanes(self):
+        data = _minimal_valid_dict()
+        data["roads"][0]["lanes_back"] = 0
+        data["roads"][0]["uturns"] = [{"id": "ut1", "direction": "forward", "lanes": 1}]
+        issues = validate_network(NetworkProject.model_validate(data))
+        self.assertTrue(any(i.code == "uturn_requires_bidirectional" for i in issues))
+
+        data2 = _minimal_valid_dict()
+        data2["roads"][0]["uturns"] = [{"id": "ut1", "direction": "both", "lanes": 3}]
+        issues2 = validate_network(NetworkProject.model_validate(data2))
+        self.assertTrue(any(i.code == "uturn_too_many_lanes" for i in issues2))
+
     def test_store_crud_and_registry_discovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = NetworkStore(user_dir=Path(tmp))
@@ -221,6 +254,51 @@ class TestHeadlessSumoSmoke(unittest.TestCase):
                 jm = scenario.get_junction_metrics()
                 self.assertIsNotNone(jm)
                 self.assertEqual(len(jm.od), 6)
+            finally:
+                try:
+                    traci.close(wait=False)
+                except Exception:
+                    pass
+                if hasattr(traci.main, "_connections"):
+                    traci.main._connections.pop("default", None)
+                    traci.main._connections.pop("", None)
+
+    def test_uturn_vehicles_actually_make_uturn_in_sumo(self):
+        data = _minimal_valid_dict()
+        data["id"] = "uturn_live"
+        data["roads"][0]["uturns"] = [
+            {"id": "ut1", "direction": "forward", "lanes": 1, "position_m": 100, "vehs_per_hour": 360}
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            net_json = Path(tmp) / "network.json"
+            net_json.write_text(json.dumps(data), encoding="utf-8")
+            scenario = UserNetworkScenario(net_json, build_dir=Path(tmp) / "build")
+            scenario.reload_settings()
+
+            cmd = [
+                settings.SUMO_BINARY,
+                "-c",
+                scenario.sumocfg_file,
+                "--step-length",
+                str(settings.STEP_LENGTH),
+                "--start",
+                "--quit-on-end",
+                "--no-step-log",
+                "true",
+                "--no-warnings",
+                "true",
+            ]
+            traci.start(cmd, stdout=subprocess.DEVNULL)
+            try:
+                scenario.reset_state()
+                saw_uturn_return = False
+                for _ in range(250):  # 25s
+                    traci.simulationStep()
+                    scenario.on_step()
+                    for vid in traci.vehicle.getIDList():
+                        if vid.startswith("ut_") and traci.vehicle.getRoadID(vid) == "A_B_b_1":
+                            saw_uturn_return = True
+                self.assertTrue(saw_uturn_return, "Expected U-turn vehicles to cross onto return edge A_B_b_1")
             finally:
                 try:
                     traci.close(wait=False)

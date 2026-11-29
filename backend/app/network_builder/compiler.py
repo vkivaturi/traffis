@@ -21,17 +21,21 @@ from .schema import (
     ObstacleDef,
     RoadDef,
     SignalPlanDef,
+    UTurnDef,
     ValidationIssue,
     edge_id_for,
     incoming_edge_for_road_at_junction,
+    offset_polyline,
     outgoing_edge_for_road_at_junction,
+    road_length_m,
     road_polyline,
+    split_polyline_at_distances,
     validate_network,
 )
 
 logger = logging.getLogger("network_compiler")
 
-COMPILER_VERSION = "1"
+COMPILER_VERSION = "3"
 
 
 def write_text_safe(path: Path, content: str) -> None:
@@ -90,7 +94,258 @@ def compute_project_hash(project: NetworkProject) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def _write_nod_xml(project: NetworkProject, path: Path) -> None:
+@dataclass
+class _EdgeSpec:
+    id: str
+    from_node: str
+    to_node: str
+    num_lanes: int
+    speed_ms: float
+    width: float
+    shape: List[List[float]]
+    road_id: str
+    direction: str  # "forward" | "backward"
+    start_dist_m: float
+    end_dist_m: float
+
+
+@dataclass
+class _ConnSpec:
+    from_edge: str
+    to_edge: str
+    from_lane: int
+    to_lane: int
+    speed_ms: Optional[float] = None
+
+
+@dataclass
+class _UTurnFlowSpec:
+    id: str
+    route_id: str
+    edges: List[str]
+    vehs_per_hour: float
+
+
+@dataclass
+class _RoadLayout:
+    extra_nodes: List[Tuple[str, float, float]]
+    edges: List[_EdgeSpec]
+    connections: List[_ConnSpec]
+    uturn_flows: List[_UTurnFlowSpec]
+    # (road_id, direction) -> ordered list of _EdgeSpec along travel direction
+    road_edges: Dict[Tuple[str, str], List[_EdgeSpec]]
+
+
+def _build_road_layout(project: NetworkProject) -> _RoadLayout:
+    junctions_by_id = {j.id: j for j in project.junctions}
+    width = project.settings.lane_width_m
+    offset_sign = 1.0 if project.settings.drive_side == "left" else -1.0
+
+    extra_nodes: List[Tuple[str, float, float]] = []
+    edges: List[_EdgeSpec] = []
+    connections: List[_ConnSpec] = []
+    uturn_flows: List[_UTurnFlowSpec] = []
+    road_edges: Dict[Tuple[str, str], List[_EdgeSpec]] = {}
+
+    for r in project.roads:
+        speed_ms = (r.speed_kmh if r.speed_kmh is not None else project.settings.default_speed_kmh) / 3.6
+        base_poly = road_polyline(r, junctions_by_id)
+        total_len = road_length_m(r, junctions_by_id)
+        median_offset = (r.median_width_m / 2.0) * offset_sign if (r.lanes_back > 0 and r.median_width_m > 0) else 0.0
+
+        if not r.uturns or r.lanes_back < 1:
+            fwd_shape = offset_polyline(base_poly, median_offset) if (r.points or median_offset != 0.0) else []
+            fwd_edge = _EdgeSpec(
+                id=edge_id_for(r.id, "forward"),
+                from_node=r.from_junction,
+                to_node=r.to_junction,
+                num_lanes=r.lanes,
+                speed_ms=speed_ms,
+                width=width,
+                shape=fwd_shape,
+                road_id=r.id,
+                direction="forward",
+                start_dist_m=0.0,
+                end_dist_m=total_len,
+            )
+            edges.append(fwd_edge)
+            road_edges[(r.id, "forward")] = [fwd_edge]
+
+            if r.lanes_back > 0:
+                rev_poly = list(reversed(base_poly))
+                bwd_shape = offset_polyline(rev_poly, median_offset) if (r.points or median_offset != 0.0) else []
+                bwd_edge = _EdgeSpec(
+                    id=edge_id_for(r.id, "backward"),
+                    from_node=r.to_junction,
+                    to_node=r.from_junction,
+                    num_lanes=r.lanes_back,
+                    speed_ms=speed_ms,
+                    width=width,
+                    shape=bwd_shape,
+                    road_id=r.id,
+                    direction="backward",
+                    start_dist_m=0.0,
+                    end_dist_m=total_len,
+                )
+                edges.append(bwd_edge)
+                road_edges[(r.id, "backward")] = [bwd_edge]
+            continue
+
+        # Road with 1+ U-turns: sort U-turns along forward direction and split polyline
+        sorted_uturns: List[Tuple[float, UTurnDef]] = []
+        for ut in r.uturns:
+            pos = ut.position_m if ut.position_m is not None else round(total_len / 2.0, 2)
+            pos = max(5.0, min(total_len - 5.0, pos))
+            sorted_uturns.append((pos, ut))
+        sorted_uturns.sort(key=lambda item: item[0])
+
+        split_dists = [p for p, _ in sorted_uturns]
+        sub_polys, split_pts = split_polyline_at_distances(base_poly, split_dists)
+
+        node_chain = [r.from_junction]
+        for (_, ut), sp in zip(sorted_uturns, split_pts):
+            nid = f"ut_{r.id}_{ut.id}"
+            extra_nodes.append((nid, sp[0], sp[1]))
+            node_chain.append(nid)
+        node_chain.append(r.to_junction)
+
+        # Forward sub-edges: 0..k
+        fwd_list: List[_EdgeSpec] = []
+        cum_d = 0.0
+        for i, sub_p in enumerate(sub_polys):
+            seg_end = split_dists[i] if i < len(split_dists) else total_len
+            shp = offset_polyline(sub_p, median_offset) if (len(sub_p) > 2 or median_offset != 0.0) else []
+            spec = _EdgeSpec(
+                id=f"{edge_id_for(r.id, 'forward')}_{i}",
+                from_node=node_chain[i],
+                to_node=node_chain[i + 1],
+                num_lanes=r.lanes,
+                speed_ms=speed_ms,
+                width=width,
+                shape=shp,
+                road_id=r.id,
+                direction="forward",
+                start_dist_m=cum_d,
+                end_dist_m=seg_end,
+            )
+            edges.append(spec)
+            fwd_list.append(spec)
+            cum_d = seg_end
+        road_edges[(r.id, "forward")] = fwd_list
+
+        # Backward sub-edges ordered along backward travel (from to_junction -> from_junction)
+        bwd_list: List[_EdgeSpec] = []
+        num_subs = len(sub_polys)
+        cum_b = 0.0
+        for j in range(num_subs):
+            orig_i = num_subs - 1 - j
+            sub_p = list(reversed(sub_polys[orig_i]))
+            seg_len = (split_dists[orig_i] if orig_i < len(split_dists) else total_len) - (
+                split_dists[orig_i - 1] if orig_i > 0 else 0.0
+            )
+            shp = offset_polyline(sub_p, median_offset) if (len(sub_p) > 2 or median_offset != 0.0) else []
+            spec = _EdgeSpec(
+                id=f"{edge_id_for(r.id, 'backward')}_{j}",
+                from_node=node_chain[orig_i + 1],
+                to_node=node_chain[orig_i],
+                num_lanes=r.lanes_back,
+                speed_ms=speed_ms,
+                width=width,
+                shape=shp,
+                road_id=r.id,
+                direction="backward",
+                start_dist_m=cum_b,
+                end_dist_m=cum_b + seg_len,
+            )
+            edges.append(spec)
+            bwd_list.append(spec)
+            cum_b += seg_len
+        road_edges[(r.id, "backward")] = bwd_list
+
+        # Explicit connections at each split node: straight-through + allowed U-turns
+        for i, (_, ut) in enumerate(sorted_uturns):
+            f_in = fwd_list[i]
+            f_out = fwd_list[i + 1]
+            # At split node node_chain[i + 1]:
+            # backward entering this node is bwd_list[num_subs - 2 - i]
+            # backward leaving this node is bwd_list[num_subs - 1 - i]
+            b_in = bwd_list[num_subs - 2 - i]
+            b_out = bwd_list[num_subs - 1 - i]
+
+            # Straight-through connections
+            for lane in range(r.lanes):
+                connections.append(_ConnSpec(f_in.id, f_out.id, lane, lane))
+            for lane in range(r.lanes_back):
+                connections.append(_ConnSpec(b_in.id, b_out.id, lane, lane))
+
+            # U-turn connections use innermost (median-side) lanes: highest lane indices
+            ut_lanes = min(ut.lanes, r.lanes, r.lanes_back)
+            if ut.direction in ("forward", "both"):
+                for k in range(ut_lanes):
+                    connections.append(
+                        _ConnSpec(f_in.id, b_out.id, r.lanes - 1 - k, r.lanes_back - 1 - k, speed_ms=8.33)
+                    )
+                if ut.vehs_per_hour > 0:
+                    # Route: enter forward from road start -> take U-turn -> exit backward to road start
+                    f_prefix = [e.id for e in fwd_list[: i + 1]]
+                    b_suffix = [e.id for e in bwd_list[num_subs - 1 - i :]]
+                    fid = f"ut_{r.id}_{ut.id}_f"
+                    uturn_flows.append(
+                        _UTurnFlowSpec(
+                            id=fid,
+                            route_id=f"r_{fid}",
+                            edges=f_prefix + b_suffix,
+                            vehs_per_hour=ut.vehs_per_hour,
+                        )
+                    )
+            if ut.direction in ("backward", "both"):
+                for k in range(ut_lanes):
+                    connections.append(
+                        _ConnSpec(b_in.id, f_out.id, r.lanes_back - 1 - k, r.lanes - 1 - k, speed_ms=8.33)
+                    )
+                if ut.vehs_per_hour > 0:
+                    b_prefix = [e.id for e in bwd_list[: num_subs - 1 - i]]
+                    f_suffix = [e.id for e in fwd_list[i + 1 :]]
+                    fid = f"ut_{r.id}_{ut.id}_b"
+                    uturn_flows.append(
+                        _UTurnFlowSpec(
+                            id=fid,
+                            route_id=f"r_{fid}",
+                            edges=b_prefix + f_suffix,
+                            vehs_per_hour=ut.vehs_per_hour,
+                        )
+                    )
+
+    return _RoadLayout(
+        extra_nodes=extra_nodes,
+        edges=edges,
+        connections=connections,
+        uturn_flows=uturn_flows,
+        road_edges=road_edges,
+    )
+
+
+def _incoming_edge_id(road: RoadDef, junction_id: str, layout: _RoadLayout) -> Optional[str]:
+    if road.to_junction == junction_id and road.lanes >= 1:
+        seq = layout.road_edges.get((road.id, "forward"))
+        return seq[-1].id if seq else None
+    if road.from_junction == junction_id and road.lanes_back >= 1:
+        seq = layout.road_edges.get((road.id, "backward"))
+        return seq[-1].id if seq else None
+    return None
+
+
+def _outgoing_edge_id(road: RoadDef, junction_id: str, layout: _RoadLayout) -> Optional[str]:
+    if road.from_junction == junction_id and road.lanes >= 1:
+        seq = layout.road_edges.get((road.id, "forward"))
+        return seq[0].id if seq else None
+    if road.to_junction == junction_id and road.lanes_back >= 1:
+        seq = layout.road_edges.get((road.id, "backward"))
+        return seq[0].id if seq else None
+    return None
+
+
+def _write_nod_xml(project: NetworkProject, layout: _RoadLayout, path: Path) -> None:
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<nodes xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
@@ -101,16 +356,17 @@ def _write_nod_xml(project: NetworkProject, path: Path) -> None:
         lines.append(
             f'    <node id={quoteattr(j.id)} x="{j.x:g}" y="{j.y:g}" type={quoteattr(j.type)}{extra}/>'
         )
+    for nid, nx, ny in layout.extra_nodes:
+        lines.append(f'    <node id={quoteattr(nid)} x="{nx:g}" y="{ny:g}" type="priority"/>')
     lines.append("</nodes>")
     write_text_safe(path, "\n".join(lines) + "\n")
 
 
-def _write_edg_xml(project: NetworkProject, path: Path) -> None:
-    junctions_by_id = {j.id: j for j in project.junctions}
-    closures: Dict[str, Set[int]] = defaultdict(set)
+def _write_edg_xml(project: NetworkProject, layout: _RoadLayout, path: Path) -> None:
+    closures: Dict[Tuple[str, str], Set[int]] = defaultdict(set)
     for obs in project.obstacles:
         if obs.kind == "lane_closure":
-            closures[edge_id_for(obs.road, obs.direction)].add(obs.lane)
+            closures[(obs.road, obs.direction)].add(obs.lane)
 
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
@@ -118,44 +374,63 @@ def _write_edg_xml(project: NetworkProject, path: Path) -> None:
         'xsi:noNamespaceSchemaLocation="http://sumo.dlr.de/xsd/edges_file.xsd">',
     ]
 
-    width = project.settings.lane_width_m
-    for r in project.roads:
-        speed_ms = (r.speed_kmh if r.speed_kmh is not None else project.settings.default_speed_kmh) / 3.6
-        pts = road_polyline(r, junctions_by_id)
-        fwd_shape = " ".join(f"{p[0]:g},{p[1]:g}" for p in pts) if r.points else ""
-        bwd_shape = " ".join(f"{p[0]:g},{p[1]:g}" for p in reversed(pts)) if r.points else ""
-
-        def emit_edge(eid: str, frm: str, to: str, num_lanes: int, shape: str) -> None:
-            shape_attr = f" shape={quoteattr(shape)}" if shape else ""
-            closed_lanes = sorted(closures.get(eid, set()))
-            header = (
-                f'    <edge id={quoteattr(eid)} from={quoteattr(frm)} to={quoteattr(to)} '
-                f'numLanes="{num_lanes}" speed="{speed_ms:.3f}" width="{width:g}"{shape_attr}'
-            )
-            if closed_lanes:
-                lines.append(header + ">")
-                for lane_idx in closed_lanes:
-                    lines.append(f'        <lane index="{lane_idx}" disallow="all"/>')
-                lines.append("    </edge>")
-            else:
-                lines.append(header + "/>")
-
-        emit_edge(edge_id_for(r.id, "forward"), r.from_junction, r.to_junction, r.lanes, fwd_shape)
-        if r.lanes_back > 0:
-            emit_edge(edge_id_for(r.id, "backward"), r.to_junction, r.from_junction, r.lanes_back, bwd_shape)
+    for edge in layout.edges:
+        shape_str = " ".join(f"{p[0]:g},{p[1]:g}" for p in edge.shape) if edge.shape else ""
+        shape_attr = f" shape={quoteattr(shape_str)}" if shape_str else ""
+        closed_lanes = sorted(closures.get((edge.road_id, edge.direction), set()))
+        header = (
+            f'    <edge id={quoteattr(edge.id)} from={quoteattr(edge.from_node)} to={quoteattr(edge.to_node)} '
+            f'numLanes="{edge.num_lanes}" speed="{edge.speed_ms:.3f}" width="{edge.width:g}"{shape_attr}'
+        )
+        if closed_lanes:
+            lines.append(header + ">")
+            for lane_idx in closed_lanes:
+                lines.append(f'        <lane index="{lane_idx}" disallow="all"/>')
+            lines.append("    </edge>")
+        else:
+            lines.append(header + "/>")
 
     lines.append("</edges>")
     write_text_safe(path, "\n".join(lines) + "\n")
 
 
-def _write_netccfg(project: NetworkProject, nod_name: str, edg_name: str, net_name: str, path: Path) -> None:
+def _write_con_xml(layout: _RoadLayout, path: Path) -> Optional[Path]:
+    if not layout.connections:
+        if path.exists():
+            path.unlink(missing_ok=True)
+        return None
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<connections xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+        'xsi:noNamespaceSchemaLocation="http://sumo.dlr.de/xsd/connections_file.xsd">',
+    ]
+    for c in layout.connections:
+        spd = f' speed="{c.speed_ms:.2f}"' if c.speed_ms is not None else ""
+        lines.append(
+            f'    <connection from={quoteattr(c.from_edge)} to={quoteattr(c.to_edge)} '
+            f'fromLane="{c.from_lane}" toLane="{c.to_lane}"{spd}/>'
+        )
+    lines.append("</connections>")
+    write_text_safe(path, "\n".join(lines) + "\n")
+    return path
+
+
+def _write_netccfg(
+    project: NetworkProject,
+    nod_name: str,
+    edg_name: str,
+    con_name: Optional[str],
+    net_name: str,
+    path: Path,
+) -> None:
     lefthand = "true" if project.settings.drive_side == "left" else "false"
+    con_line = f'        <connection-files value={quoteattr(con_name)}/>\n' if con_name else ""
     xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <configuration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://sumo.dlr.de/xsd/netconvertConfiguration.xsd">
     <input>
         <node-files value={quoteattr(nod_name)}/>
         <edge-files value={quoteattr(edg_name)}/>
-    </input>
+{con_line}    </input>
     <output>
         <output-file value={quoteattr(net_name)}/>
     </output>
@@ -276,6 +551,7 @@ def _bfs_shortest_path(adjacency: Dict[str, Set[str]], start_edge: str, end_edge
 
 def _resolve_flow_routes(
     project: NetworkProject,
+    layout: _RoadLayout,
     adjacency: Dict[str, Set[str]],
 ) -> Tuple[Dict[str, List[str]], List[ValidationIssue]]:
     connected: Dict[str, List[RoadDef]] = defaultdict(list)
@@ -291,8 +567,8 @@ def _resolve_flow_routes(
         dest_roads = connected.get(flow.to_junction, [])
         if not orig_roads or not dest_roads:
             continue
-        start_edge = outgoing_edge_for_road_at_junction(orig_roads[0], flow.from_junction)
-        end_edge = incoming_edge_for_road_at_junction(dest_roads[0], flow.to_junction)
+        start_edge = _outgoing_edge_id(orig_roads[0], flow.from_junction, layout)
+        end_edge = _incoming_edge_id(dest_roads[0], flow.to_junction, layout)
         if not start_edge or not end_edge:
             continue
 
@@ -342,6 +618,7 @@ def _build_phase_state_string(
 
 def _write_tll_xml(
     project: NetworkProject,
+    layout: _RoadLayout,
     tl_links: Dict[str, Dict[int, str]],
     junction_responses: Dict[str, Dict[int, str]],
     path: Path,
@@ -374,7 +651,7 @@ def _write_tll_xml(
             for rid in phase.approaches:
                 r = roads_by_id.get(rid)
                 if r:
-                    inc = incoming_edge_for_road_at_junction(r, plan.junction)
+                    inc = _incoming_edge_id(r, plan.junction, layout)
                     if inc:
                         green_edges.add(inc)
 
@@ -400,6 +677,7 @@ def _write_tll_xml(
 
 def _write_rou_xml(
     project: NetworkProject,
+    layout: _RoadLayout,
     flow_routes: Dict[str, List[str]],
     lane_lengths: Dict[str, float],
     path: Path,
@@ -438,14 +716,25 @@ def _write_rou_xml(
         if not edges:
             continue
         lines.append(f'    <route id={quoteattr(f"r_{flow.id}")} edges={quoteattr(" ".join(edges))}/>')
-    if flow_routes:
+    for utf in layout.uturn_flows:
+        lines.append(f'    <route id={quoteattr(utf.route_id)} edges={quoteattr(" ".join(utf.edges))}/>')
+    if flow_routes or layout.uturn_flows:
         lines.append("")
 
     for obs in blockages:
-        eid = edge_id_for(obs.road, obs.direction)
+        sub_edges = layout.road_edges.get((obs.road, obs.direction)) or []
+        pos_m = obs.position_m or 0.0
+        target_spec = sub_edges[0] if sub_edges else None
+        local_pos = pos_m
+        for sp in sub_edges:
+            if sp.start_dist_m <= pos_m <= sp.end_dist_m:
+                target_spec = sp
+                local_pos = pos_m - sp.start_dist_m
+                break
+        eid = target_spec.id if target_spec else edge_id_for(obs.road, obs.direction)
         lid = f"{eid}_{obs.lane}"
         ob_len = obs.length_m or 8.0
-        raw_end = (obs.position_m or 0.0) + ob_len
+        raw_end = local_pos + ob_len
         compiled_len = lane_lengths.get(lid)
         end_pos = raw_end
         if compiled_len is not None and compiled_len > 0:
@@ -474,6 +763,12 @@ def _write_rou_xml(
         lines.append(
             f'    <flow id={quoteattr(flow.id)} route={quoteattr(f"r_{flow.id}")} type="user_mix" '
             f'begin="0" end="100000" vehsPerHour="{flow.vehs_per_hour:g}" '
+            f'departLane="best" departSpeed="desired"/>'
+        )
+    for utf in layout.uturn_flows:
+        lines.append(
+            f'    <flow id={quoteattr(utf.id)} route={quoteattr(utf.route_id)} type="user_mix" '
+            f'begin="0" end="100000" vehsPerHour="{utf.vehs_per_hour:g}" '
             f'departLane="best" departSpeed="desired"/>'
         )
 
@@ -519,6 +814,7 @@ def compile_network(project: NetworkProject, build_dir: Path, force: bool = Fals
     nid = project.id
     nod_file = build_dir / f"{nid}.nod.xml"
     edg_file = build_dir / f"{nid}.edg.xml"
+    con_file = build_dir / f"{nid}.con.xml"
     netccfg_file = build_dir / f"{nid}.netccfg"
     net_file = build_dir / f"{nid}.net.xml"
     tll_file = build_dir / f"{nid}.tll.xml"
@@ -546,24 +842,33 @@ def compile_network(project: NetworkProject, build_dir: Path, force: bool = Fals
         except Exception:
             pass
 
-    _write_nod_xml(project, nod_file)
-    _write_edg_xml(project, edg_file)
-    _write_netccfg(project, nod_file.name, edg_file.name, net_file.name, netccfg_file)
+    layout = _build_road_layout(project)
+    _write_nod_xml(project, layout, nod_file)
+    _write_edg_xml(project, layout, edg_file)
+    written_con = _write_con_xml(layout, con_file)
+    _write_netccfg(
+        project,
+        nod_file.name,
+        edg_file.name,
+        written_con.name if written_con else None,
+        net_file.name,
+        netccfg_file,
+    )
 
     warnings = _run_netconvert(netccfg_file)
 
     adjacency, lane_lengths, tl_links, junction_responses = _parse_compiled_net(net_file)
 
-    flow_routes, reach_issues = _resolve_flow_routes(project, adjacency)
+    flow_routes, reach_issues = _resolve_flow_routes(project, layout, adjacency)
     if reach_issues:
         summary = "; ".join(i.message for i in reach_issues[:5])
         raise CompileError(f"Route reachability check failed: {summary}", issues=reach_issues)
 
-    written_tll = _write_tll_xml(project, tl_links, junction_responses, tll_file)
+    written_tll = _write_tll_xml(project, layout, tl_links, junction_responses, tll_file)
     if written_tll is None and tll_file.exists():
         tll_file.unlink(missing_ok=True)
 
-    _write_rou_xml(project, flow_routes, lane_lengths, rou_file, warnings)
+    _write_rou_xml(project, layout, flow_routes, lane_lengths, rou_file, warnings)
     _write_sumocfg(
         net_file.name,
         rou_file.name,

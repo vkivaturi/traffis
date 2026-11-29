@@ -24,6 +24,7 @@ import {
   Plus,
 } from 'lucide-react';
 import type {
+  BendPoint,
   EditorSelection,
   EditorTool,
   FlowDef,
@@ -32,6 +33,8 @@ import type {
   NetworkProject,
   NetworkRecord,
   RoadDef,
+  UTurnDef,
+  UTurnDirection,
   ValidationIssue,
 } from '../types/networkBuilder';
 import type { NetworkGeometry } from '../types/simulation';
@@ -93,11 +96,123 @@ function createBlankProject(id = 'my_network', name = 'My Network'): NetworkProj
   };
 }
 
+function filletCorner(
+  pPrev: [number, number],
+  pCurr: [number, number],
+  pNext: [number, number],
+  radius: number,
+  segments = 8
+): [number, number][] {
+  if (radius <= 0) return [pCurr];
+  const v1x = pPrev[0] - pCurr[0];
+  const v1y = pPrev[1] - pCurr[1];
+  const v2x = pNext[0] - pCurr[0];
+  const v2y = pNext[1] - pCurr[1];
+  const len1 = Math.hypot(v1x, v1y);
+  const len2 = Math.hypot(v2x, v2y);
+  if (len1 < 1e-3 || len2 < 1e-3) return [pCurr];
+
+  const u1x = v1x / len1;
+  const u1y = v1y / len1;
+  const u2x = v2x / len2;
+  const u2y = v2y / len2;
+  const dot = Math.max(-1, Math.min(1, u1x * u2x + u1y * u2y));
+  const theta = Math.acos(dot);
+  if (theta < 0.05 || Math.abs(Math.PI - theta) < 0.05) return [pCurr];
+
+  const halfTheta = theta / 2;
+  const tanHalf = Math.tan(halfTheta);
+  if (tanHalf < 1e-6) return [pCurr];
+
+  const t = Math.min(radius / tanHalf, 0.45 * Math.min(len1, len2));
+  if (t < 0.25) return [pCurr];
+
+  const rEff = t * tanHalf;
+  const t1x = pCurr[0] + u1x * t;
+  const t1y = pCurr[1] + u1y * t;
+  const t2x = pCurr[0] + u2x * t;
+  const t2y = pCurr[1] + u2y * t;
+
+  let bx = u1x + u2x;
+  let by = u1y + u2y;
+  const blen = Math.hypot(bx, by);
+  if (blen < 1e-6) return [pCurr];
+  bx /= blen;
+  by /= blen;
+  const centerDist = rEff / Math.sin(halfTheta);
+  const cx = pCurr[0] + bx * centerDist;
+  const cy = pCurr[1] + by * centerDist;
+
+  const a1 = Math.atan2(t1y - cy, t1x - cx);
+  const a2 = Math.atan2(t2y - cy, t2x - cx);
+  let da = a2 - a1;
+  while (da > Math.PI) da -= 2 * Math.PI;
+  while (da < -Math.PI) da += 2 * Math.PI;
+
+  const arc: [number, number][] = [];
+  for (let i = 0; i <= segments; i++) {
+    const ang = a1 + da * (i / segments);
+    arc.push([cx + rEff * Math.cos(ang), cy + rEff * Math.sin(ang)]);
+  }
+  return arc;
+}
+
+function getRoadControlPoints(road: RoadDef, junctionsById: Map<string, JunctionDef>): [number, number][] {
+  const a = junctionsById.get(road.from);
+  const b = junctionsById.get(road.to);
+  if (!a || !b) return [];
+  return [[a.x, a.y], ...road.points.map((p): [number, number] => [p[0], p[1]]), [b.x, b.y]];
+}
+
 function getRoadPolyline(road: RoadDef, junctionsById: Map<string, JunctionDef>): [number, number][] {
   const a = junctionsById.get(road.from);
   const b = junctionsById.get(road.to);
   if (!a || !b) return [];
-  return [[a.x, a.y], ...road.points, [b.x, b.y]];
+  if (road.points.length === 0) return [[a.x, a.y], [b.x, b.y]];
+
+  const raw: [number, number, number][] = [
+    [a.x, a.y, 0],
+    ...road.points.map((p): [number, number, number] => [p[0], p[1], p[2] ?? 0]),
+    [b.x, b.y, 0],
+  ];
+  const out: [number, number][] = [[raw[0][0], raw[0][1]]];
+  for (let i = 1; i < raw.length - 1; i++) {
+    const arc = filletCorner(
+      [raw[i - 1][0], raw[i - 1][1]],
+      [raw[i][0], raw[i][1]],
+      [raw[i + 1][0], raw[i + 1][1]],
+      raw[i][2]
+    );
+    for (const pt of arc) {
+      const last = out[out.length - 1];
+      if (Math.hypot(pt[0] - last[0], pt[1] - last[1]) > 0.05) {
+        out.push(pt);
+      }
+    }
+  }
+  const end: [number, number] = [raw[raw.length - 1][0], raw[raw.length - 1][1]];
+  const last = out[out.length - 1];
+  if (Math.hypot(end[0] - last[0], end[1] - last[1]) > 0.05) {
+    out.push(end);
+  }
+  return out;
+}
+
+function pointAtDistance(pts: [number, number][], targetDist: number): [number, number] {
+  if (pts.length === 0) return [0, 0];
+  let cum = 0;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const segLen = Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]);
+    if (cum + segLen >= targetDist || i === pts.length - 2) {
+      const t = segLen > 1e-6 ? Math.max(0, Math.min(1, (targetDist - cum) / segLen)) : 0;
+      return [
+        pts[i][0] + (pts[i + 1][0] - pts[i][0]) * t,
+        pts[i][1] + (pts[i + 1][1] - pts[i][1]) * t,
+      ];
+    }
+    cum += segLen;
+  }
+  return pts[pts.length - 1];
 }
 
 function polylineLength(pts: [number, number][]): number {
@@ -464,12 +579,12 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
         }
       }
 
-      // 3. Roads (segments)
+      // 3. Roads (control segments for bend insertion & hit testing)
       let bestRoad: { id: string; segIdx: number; dist: number; projX: number; projY: number } | null = null;
       for (const r of project.roads) {
-        const pts = getRoadPolyline(r, junctionsById);
-        for (let i = 0; i < pts.length - 1; i++) {
-          const res = distToSegment(wx, wy, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]);
+        const ctrlPts = getRoadControlPoints(r, junctionsById);
+        for (let i = 0; i < ctrlPts.length - 1; i++) {
+          const res = distToSegment(wx, wy, ctrlPts[i][0], ctrlPts[i][1], ctrlPts[i + 1][0], ctrlPts[i + 1][1]);
           if (res.dist <= hitRadiusM && (!bestRoad || res.dist < bestRoad.dist)) {
             bestRoad = { id: r.id, segIdx: i, ...res };
           }
@@ -544,7 +659,7 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
 
     if (tool === 'shape_point') {
       if (hit && hit.kind === 'road') {
-        const pt: [number, number] = [snapCoord(hit.projX), snapCoord(hit.projY)];
+        const pt: BendPoint = [snapCoord(hit.projX), snapCoord(hit.projY), 20];
         commitProject((prev) => ({
           ...prev,
           roads: prev.roads.map((r) => {
@@ -621,7 +736,13 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
             r.id === drag.roadId
               ? {
                   ...r,
-                  points: r.points.map((pt, idx) => (idx === drag.index ? [nx, ny] : pt)),
+                  points: r.points.map((pt, idx): BendPoint =>
+                    idx === drag.index
+                      ? pt[2] !== undefined
+                        ? [nx, ny, pt[2]]
+                        : [nx, ny]
+                      : pt
+                  ),
                 }
               : r
           ),
@@ -899,7 +1020,11 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
         (selection?.kind === 'shape_point' && selection.roadId === r.id);
       const hasError = errorElementIds.has(r.id);
       const totalLanes = r.lanes + r.lanes_back;
-      const roadWpx = Math.max(4, totalLanes * project.settings.lane_width_m * camera.zoom);
+      const medianW = r.lanes_back > 0 ? r.median_width_m ?? 0 : 0;
+      const roadWpx = Math.max(
+        4,
+        (totalLanes * project.settings.lane_width_m + medianW) * camera.zoom
+      );
 
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
@@ -921,12 +1046,45 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
       ctx.lineWidth = Math.max(2, roadWpx - 2);
       ctx.stroke();
 
-      // Centreline (yellow if two-way, dashed sky if one-way)
-      ctx.strokeStyle = r.lanes_back > 0 ? '#facc15' : '#38bdf8';
-      ctx.lineWidth = Math.max(1, 1.5);
-      if (r.lanes_back === 0) ctx.setLineDash([6, 6]);
-      ctx.stroke();
-      ctx.setLineDash([]);
+      // Median divider strip (when median_width_m > 0) or yellow/dashed centreline
+      if (r.lanes_back > 0 && medianW > 0) {
+        const medPx = Math.max(2, medianW * camera.zoom);
+        ctx.strokeStyle = '#14532d';
+        ctx.lineWidth = medPx;
+        ctx.stroke();
+        ctx.strokeStyle = '#facc15';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      } else {
+        ctx.strokeStyle = r.lanes_back > 0 ? '#facc15' : '#38bdf8';
+        ctx.lineWidth = Math.max(1, 1.5);
+        if (r.lanes_back === 0) ctx.setLineDash([6, 6]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      // U-turn markers along the road
+      const totalRoadLen = polylineLength(pts);
+      for (const ut of r.uturns ?? []) {
+        const posM = ut.position_m ?? totalRoadLen / 2;
+        const [ux, uy] = pointAtDistance(pts, posM);
+        const usx = sx(ux);
+        const usy = sy(uy);
+        ctx.fillStyle = '#0f172a';
+        ctx.strokeStyle = '#f59e0b';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(usx, usy, 9, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        const arrow = ut.direction === 'both' ? '⇄' : ut.direction === 'forward' ? '↺' : '↻';
+        ctx.font = '700 10px Inter, system-ui, sans-serif';
+        ctx.fillStyle = '#fbbf24';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(arrow, usx, usy);
+      }
 
       // Midpoint label (name + lanes + length)
       const midSeg = Math.floor((pts.length - 1) / 2);
@@ -1472,26 +1630,344 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                   />
                 </label>
 
+                {selectedRoad.lanes_back > 0 && (
+                  <label className="ne-field">
+                    <span className="ne-field-label">Median Divider Width (m)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={20}
+                      step={0.5}
+                      value={selectedRoad.median_width_m ?? 0}
+                      onChange={(e) => {
+                        const median_width_m = Math.max(0, Math.min(20, Number(e.target.value) || 0));
+                        commitProject((prev) => ({
+                          ...prev,
+                          roads: prev.roads.map((r) =>
+                            r.id === selectedRoad.id ? { ...r, median_width_m } : r
+                          ),
+                        }));
+                      }}
+                      className="ne-input ne-input-full ne-mono"
+                    />
+                  </label>
+                )}
+
+                {/* Bend Points & Curve Radius Configuration */}
                 <div className="ne-subtle-divider">
                   <div className="ne-section-head">
-                    <span className="ne-field-label">Bend points: {selectedRoad.points.length}</span>
+                    <span className="ne-field-label">
+                      Bend Points ({selectedRoad.points.length})
+                    </span>
                     {selectedRoad.points.length > 0 && (
                       <button
-                        onClick={() =>
+                        onClick={() => {
                           commitProject((prev) => ({
                             ...prev,
                             roads: prev.roads.map((r) =>
                               r.id === selectedRoad.id ? { ...r, points: [] } : r
                             ),
-                          }))
-                        }
+                          }));
+                          setSelection({ kind: 'road', id: selectedRoad.id });
+                        }}
                         className="ne-link-btn ne-link-amber"
                       >
                         Straighten road
                       </button>
                     )}
                   </div>
+
+                  {selectedRoad.points.map((pt, idx) => {
+                    const isPtSelected =
+                      selection?.kind === 'shape_point' &&
+                      selection.roadId === selectedRoad.id &&
+                      selection.index === idx;
+                    const radius = pt[2] ?? 0;
+                    return (
+                      <div
+                        key={idx}
+                        onClick={() =>
+                          setSelection({ kind: 'shape_point', roadId: selectedRoad.id, index: idx })
+                        }
+                        style={{
+                          padding: '8px',
+                          borderRadius: '7px',
+                          border: isPtSelected ? '1px solid #38bdf8' : '1px solid #1e293b',
+                          backgroundColor: isPtSelected ? 'rgba(56, 189, 248, 0.08)' : '#0b1120',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '6px',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <div className="ne-section-head">
+                          <span style={{ fontSize: '11px', fontWeight: 600, color: '#e2e8f0' }}>
+                            Bend #{idx + 1} ({Math.round(pt[0])}, {Math.round(pt[1])})
+                          </span>
+                          <button
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              deleteElement({ kind: 'shape_point', roadId: selectedRoad.id, index: idx });
+                            }}
+                            className="ne-link-btn ne-link-rose"
+                            title="Delete bend point"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+
+                        <label className="ne-field" onClick={(ev) => ev.stopPropagation()}>
+                          <div className="ne-section-head">
+                            <span className="ne-field-label">Curve Radius (m)</span>
+                            <span className="ne-mono" style={{ fontSize: '11px', color: '#7dd3fc' }}>
+                              {radius} m
+                            </span>
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <input
+                              type="range"
+                              min={0}
+                              max={120}
+                              step={1}
+                              value={Math.min(120, radius)}
+                              onChange={(e) => {
+                                const nextRad = Math.max(0, Number(e.target.value) || 0);
+                                commitProject((prev) => ({
+                                  ...prev,
+                                  roads: prev.roads.map((r) =>
+                                    r.id === selectedRoad.id
+                                      ? {
+                                          ...r,
+                                          points: r.points.map((p, i): BendPoint =>
+                                            i === idx ? [p[0], p[1], nextRad] : p
+                                          ),
+                                        }
+                                      : r
+                                  ),
+                                }));
+                              }}
+                              style={{ flex: 1 }}
+                            />
+                            <input
+                              type="number"
+                              min={0}
+                              max={500}
+                              value={radius}
+                              onChange={(e) => {
+                                const nextRad = Math.max(0, Math.min(500, Number(e.target.value) || 0));
+                                commitProject((prev) => ({
+                                  ...prev,
+                                  roads: prev.roads.map((r) =>
+                                    r.id === selectedRoad.id
+                                      ? {
+                                          ...r,
+                                          points: r.points.map((p, i): BendPoint =>
+                                            i === idx ? [p[0], p[1], nextRad] : p
+                                          ),
+                                        }
+                                      : r
+                                  ),
+                                }));
+                              }}
+                              className="ne-input ne-mono"
+                              style={{ width: '58px', padding: '3px 6px' }}
+                            />
+                          </div>
+                        </label>
+                      </div>
+                    );
+                  })}
                 </div>
+
+                {/* U-Turns Configuration (bi-directional roads only) */}
+                {selectedRoad.lanes_back > 0 && (
+                  <div className="ne-subtle-divider">
+                    <div className="ne-section-head">
+                      <span className="ne-field-label">
+                        U-Turns ({(selectedRoad.uturns ?? []).length})
+                      </span>
+                      <button
+                        onClick={() => {
+                          const roadLen = polylineLength(getRoadPolyline(selectedRoad, junctionsById));
+                          const existing = new Set((selectedRoad.uturns ?? []).map((u) => u.id));
+                          const newUt: UTurnDef = {
+                            id: nextUniqueId('ut_', existing),
+                            direction: 'forward',
+                            lanes: 1,
+                            position_m: Math.round(roadLen / 2),
+                            vehs_per_hour: 120,
+                          };
+                          commitProject((prev) => ({
+                            ...prev,
+                            roads: prev.roads.map((r) =>
+                              r.id === selectedRoad.id
+                                ? { ...r, uturns: [...(r.uturns ?? []), newUt] }
+                                : r
+                            ),
+                          }));
+                        }}
+                        className="ne-link-btn ne-link-sky"
+                      >
+                        <Plus size={12} />
+                        Allow U-Turn
+                      </button>
+                    </div>
+
+                    {(selectedRoad.uturns ?? []).map((ut) => {
+                      const maxLanes = Math.min(selectedRoad.lanes, selectedRoad.lanes_back);
+                      return (
+                        <div
+                          key={ut.id}
+                          style={{
+                            padding: '8px',
+                            borderRadius: '7px',
+                            border: '1px solid #1e293b',
+                            backgroundColor: '#0b1120',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '6px',
+                          }}
+                        >
+                          <div className="ne-section-head">
+                            <span style={{ fontSize: '11px', fontWeight: 600, color: '#fbbf24' }}>
+                              U-Turn · {ut.id}
+                            </span>
+                            <button
+                              onClick={() =>
+                                commitProject((prev) => ({
+                                  ...prev,
+                                  roads: prev.roads.map((r) =>
+                                    r.id === selectedRoad.id
+                                      ? { ...r, uturns: (r.uturns ?? []).filter((u) => u.id !== ut.id) }
+                                      : r
+                                  ),
+                                }))
+                              }
+                              className="ne-link-btn ne-link-rose"
+                              title="Remove U-turn"
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
+
+                          <label className="ne-field">
+                            <span className="ne-field-label">Allowed Direction</span>
+                            <select
+                              value={ut.direction}
+                              onChange={(e) => {
+                                const direction = e.target.value as UTurnDirection;
+                                commitProject((prev) => ({
+                                  ...prev,
+                                  roads: prev.roads.map((r) =>
+                                    r.id === selectedRoad.id
+                                      ? {
+                                          ...r,
+                                          uturns: (r.uturns ?? []).map((u) =>
+                                            u.id === ut.id ? { ...u, direction } : u
+                                          ),
+                                        }
+                                      : r
+                                  ),
+                                }));
+                              }}
+                              className="ne-select ne-select-full"
+                            >
+                              <option value="forward">
+                                Forward ({selectedRoad.from}→{selectedRoad.to})
+                              </option>
+                              <option value="backward">
+                                Backward ({selectedRoad.to}→{selectedRoad.from})
+                              </option>
+                              <option value="both">Both Directions</option>
+                            </select>
+                          </label>
+
+                          <div className="ne-grid-2">
+                            <label className="ne-field">
+                              <span className="ne-field-label">U-Turn Lanes</span>
+                              <input
+                                type="number"
+                                min={1}
+                                max={maxLanes}
+                                value={ut.lanes}
+                                onChange={(e) => {
+                                  const lanes = Math.max(1, Math.min(maxLanes, Number(e.target.value) || 1));
+                                  commitProject((prev) => ({
+                                    ...prev,
+                                    roads: prev.roads.map((r) =>
+                                      r.id === selectedRoad.id
+                                        ? {
+                                            ...r,
+                                            uturns: (r.uturns ?? []).map((u) =>
+                                              u.id === ut.id ? { ...u, lanes } : u
+                                            ),
+                                          }
+                                        : r
+                                    ),
+                                  }));
+                                }}
+                                className="ne-input ne-input-full ne-mono"
+                              />
+                            </label>
+                            <label className="ne-field">
+                              <span className="ne-field-label">Position (m)</span>
+                              <input
+                                type="number"
+                                min={5}
+                                value={ut.position_m ?? ''}
+                                onChange={(e) => {
+                                  const position_m = Math.max(5, Number(e.target.value) || 5);
+                                  commitProject((prev) => ({
+                                    ...prev,
+                                    roads: prev.roads.map((r) =>
+                                      r.id === selectedRoad.id
+                                        ? {
+                                            ...r,
+                                            uturns: (r.uturns ?? []).map((u) =>
+                                              u.id === ut.id ? { ...u, position_m } : u
+                                            ),
+                                          }
+                                        : r
+                                    ),
+                                  }));
+                                }}
+                                className="ne-input ne-input-full ne-mono"
+                              />
+                            </label>
+                          </div>
+
+                          <label className="ne-field">
+                            <span className="ne-field-label">U-Turn Demand (veh/h)</span>
+                            <input
+                              type="number"
+                              min={0}
+                              max={5000}
+                              step={20}
+                              value={ut.vehs_per_hour ?? 120}
+                              onChange={(e) => {
+                                const vehs_per_hour = Math.max(0, Math.min(5000, Number(e.target.value) || 0));
+                                commitProject((prev) => ({
+                                  ...prev,
+                                  roads: prev.roads.map((r) =>
+                                    r.id === selectedRoad.id
+                                      ? {
+                                          ...r,
+                                          uturns: (r.uturns ?? []).map((u) =>
+                                            u.id === ut.id ? { ...u, vehs_per_hour } : u
+                                          ),
+                                        }
+                                      : r
+                                  ),
+                                }));
+                              }}
+                              className="ne-input ne-input-full ne-mono"
+                            />
+                          </label>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </>
             ) : (
               <>

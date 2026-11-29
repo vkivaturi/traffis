@@ -99,6 +99,16 @@ class JunctionDef(BaseModel):
     label: Optional[str] = None
 
 
+class UTurnDef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    direction: Literal["forward", "backward", "both"] = "forward"
+    lanes: int = Field(default=1, ge=1, le=8)
+    position_m: Optional[float] = Field(default=None, ge=0.0)
+    vehs_per_hour: float = Field(default=120.0, ge=0.0, le=5000.0)
+
+
 class RoadDef(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
@@ -108,7 +118,9 @@ class RoadDef(BaseModel):
     lanes: int = Field(default=2, ge=1, le=8)
     lanes_back: int = Field(default=2, ge=0, le=8)
     speed_kmh: Optional[float] = Field(default=None, ge=5.0, le=150.0)
+    median_width_m: float = Field(default=0.0, ge=0.0, le=20.0)
     points: List[List[float]] = Field(default_factory=list)
+    uturns: List[UTurnDef] = Field(default_factory=list)
     name: Optional[str] = None
 
 
@@ -186,15 +198,152 @@ def edge_id_for(road_id: str, direction: Literal["forward", "backward"]) -> str:
     return f"{road_id}_f" if direction == "forward" else f"{road_id}_b"
 
 
+def _fillet_corner(
+    p_prev: List[float],
+    p_curr: List[float],
+    p_next: List[float],
+    radius: float,
+    segments: int = 8,
+) -> List[List[float]]:
+    """Expand a single bend point into a circular arc of `radius` metres."""
+    if radius <= 0.0:
+        return [[p_curr[0], p_curr[1]]]
+
+    v1x, v1y = p_prev[0] - p_curr[0], p_prev[1] - p_curr[1]
+    v2x, v2y = p_next[0] - p_curr[0], p_next[1] - p_curr[1]
+    len1 = math.hypot(v1x, v1y)
+    len2 = math.hypot(v2x, v2y)
+    if len1 < 1e-3 or len2 < 1e-3:
+        return [[p_curr[0], p_curr[1]]]
+
+    u1x, u1y = v1x / len1, v1y / len1
+    u2x, u2y = v2x / len2, v2y / len2
+    dot = max(-1.0, min(1.0, u1x * u2x + u1y * u2y))
+    theta = math.acos(dot)
+    if theta < 0.05 or abs(math.pi - theta) < 0.05:
+        return [[p_curr[0], p_curr[1]]]
+
+    half_theta = theta / 2.0
+    tan_half = math.tan(half_theta)
+    if tan_half < 1e-6:
+        return [[p_curr[0], p_curr[1]]]
+
+    max_t = 0.45 * min(len1, len2)
+    t = min(radius / tan_half, max_t)
+    if t < 0.25:
+        return [[p_curr[0], p_curr[1]]]
+
+    r_eff = t * tan_half
+    t1x, t1y = p_curr[0] + u1x * t, p_curr[1] + u1y * t
+    t2x, t2y = p_curr[0] + u2x * t, p_curr[1] + u2y * t
+
+    bx, by = u1x + u2x, u1y + u2y
+    blen = math.hypot(bx, by)
+    if blen < 1e-6:
+        return [[p_curr[0], p_curr[1]]]
+    bx, by = bx / blen, by / blen
+    center_dist = r_eff / math.sin(half_theta)
+    cx, cy = p_curr[0] + bx * center_dist, p_curr[1] + by * center_dist
+
+    a1 = math.atan2(t1y - cy, t1x - cx)
+    a2 = math.atan2(t2y - cy, t2x - cx)
+    da = a2 - a1
+    while da > math.pi:
+        da -= 2.0 * math.pi
+    while da < -math.pi:
+        da += 2.0 * math.pi
+
+    arc: List[List[float]] = []
+    for i in range(segments + 1):
+        ang = a1 + da * (i / segments)
+        arc.append([round(cx + r_eff * math.cos(ang), 2), round(cy + r_eff * math.sin(ang), 2)])
+    return arc
+
+
 def road_polyline(road: RoadDef, junctions_by_id: Dict[str, JunctionDef]) -> List[List[float]]:
+    """Return expanded `[x, y]` polyline for a road, applying fillet radii on bend points."""
     j_from = junctions_by_id[road.from_junction]
     j_to = junctions_by_id[road.to_junction]
-    pts: List[List[float]] = [[j_from.x, j_from.y]]
+    raw_pts: List[List[float]] = [[float(j_from.x), float(j_from.y), 0.0]]
     for pt in road.points:
         if len(pt) >= 2:
-            pts.append([float(pt[0]), float(pt[1])])
-    pts.append([j_to.x, j_to.y])
-    return pts
+            rad = float(pt[2]) if len(pt) >= 3 else 0.0
+            raw_pts.append([float(pt[0]), float(pt[1]), max(0.0, rad)])
+    raw_pts.append([float(j_to.x), float(j_to.y), 0.0])
+
+    if len(raw_pts) <= 2:
+        return [[raw_pts[0][0], raw_pts[0][1]], [raw_pts[-1][0], raw_pts[-1][1]]]
+
+    out: List[List[float]] = [[raw_pts[0][0], raw_pts[0][1]]]
+    for i in range(1, len(raw_pts) - 1):
+        arc = _fillet_corner(raw_pts[i - 1], raw_pts[i], raw_pts[i + 1], raw_pts[i][2])
+        for pt in arc:
+            if math.hypot(pt[0] - out[-1][0], pt[1] - out[-1][1]) > 0.05:
+                out.append(pt)
+    end_pt = [raw_pts[-1][0], raw_pts[-1][1]]
+    if math.hypot(end_pt[0] - out[-1][0], end_pt[1] - out[-1][1]) > 0.05:
+        out.append(end_pt)
+    return out
+
+
+def offset_polyline(pts: List[List[float]], d: float) -> List[List[float]]:
+    """Offset a polyline sideways by `d` metres (`d > 0` moves to the left of travel direction)."""
+    if len(pts) < 2 or abs(d) < 1e-6:
+        return [[p[0], p[1]] for p in pts]
+    normals: List[List[float]] = []
+    for i in range(len(pts) - 1):
+        dx = pts[i + 1][0] - pts[i][0]
+        dy = pts[i + 1][1] - pts[i][1]
+        length = math.hypot(dx, dy) or 1.0
+        normals.append([-dy / length, dx / length])
+    out: List[List[float]] = []
+    for i, p in enumerate(pts):
+        a = normals[max(0, i - 1)]
+        b = normals[min(len(normals) - 1, i)]
+        nx = a[0] + b[0]
+        ny = a[1] + b[1]
+        nl = math.hypot(nx, ny) or 1.0
+        nx /= nl
+        ny /= nl
+        cos_val = max(0.5, nx * b[0] + ny * b[1])
+        out.append([round(p[0] + (nx * d) / cos_val, 2), round(p[1] + (ny * d) / cos_val, 2)])
+    return out
+
+
+def split_polyline_at_distances(
+    pts: List[List[float]], distances: List[float]
+) -> tuple[List[List[List[float]]], List[List[float]]]:
+    """Split `pts` at sorted cumulative distances (in metres).
+
+    Returns `(sub_polylines, split_points)`.
+    """
+    if not distances:
+        return [pts], []
+    sub_polys: List[List[List[float]]] = []
+    split_pts: List[List[float]] = []
+    curr_poly: List[List[float]] = [[pts[0][0], pts[0][1]]]
+    cum = 0.0
+    d_idx = 0
+    for i in range(len(pts) - 1):
+        p0, p1 = pts[i], pts[i + 1]
+        seg_len = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+        seg_start = cum
+        seg_end = cum + seg_len
+        while d_idx < len(distances) and distances[d_idx] <= seg_end + 1e-6:
+            target = distances[d_idx]
+            t = 0.0 if seg_len < 1e-6 else max(0.0, min(1.0, (target - seg_start) / seg_len))
+            sp = [round(p0[0] + (p1[0] - p0[0]) * t, 2), round(p0[1] + (p1[1] - p0[1]) * t, 2)]
+            if math.hypot(sp[0] - curr_poly[-1][0], sp[1] - curr_poly[-1][1]) > 0.05:
+                curr_poly.append(sp)
+            sub_polys.append(curr_poly)
+            split_pts.append(sp)
+            curr_poly = [sp]
+            d_idx += 1
+        if math.hypot(p1[0] - curr_poly[-1][0], p1[1] - curr_poly[-1][1]) > 0.05:
+            curr_poly.append([p1[0], p1[1]])
+        cum = seg_end
+    sub_polys.append(curr_poly)
+    return sub_polys, split_pts
 
 
 def road_length_m(road: RoadDef, junctions_by_id: Dict[str, JunctionDef]) -> float:
@@ -267,8 +416,15 @@ def validate_network(project: NetworkProject) -> List[ValidationIssue]:
             add_err("unknown_junction", f"Road '{r.id}' references unknown 'to' junction '{r.to_junction}'.", "road", r.id)
 
         for idx, pt in enumerate(r.points):
-            if len(pt) != 2:
-                add_err("invalid_point", f"Road '{r.id}' shape point {idx} must be [x, y].", "road", r.id)
+            if len(pt) not in (2, 3):
+                add_err("invalid_point", f"Road '{r.id}' shape point {idx} must be [x, y] or [x, y, radius_m].", "road", r.id)
+            elif len(pt) == 3 and (pt[2] < 0 or pt[2] > 500):
+                add_err(
+                    "invalid_bend_radius",
+                    f"Road '{r.id}' shape point {idx} radius must be between 0 and 500m.",
+                    "road",
+                    r.id,
+                )
 
         if r.from_junction in junctions_by_id and r.to_junction in junctions_by_id and r.from_junction != r.to_junction:
             connected_roads[r.from_junction].append(r)
@@ -276,6 +432,33 @@ def validate_network(project: NetworkProject) -> List[ValidationIssue]:
             length = road_length_m(r, junctions_by_id)
             if length < 5.0:
                 add_err("road_too_short", f"Road '{r.id}' is too short ({length:.1f}m; minimum 5m).", "road", r.id)
+
+            # Validate U-turns on this road
+            seen_ut = set()
+            for ut in r.uturns:
+                if not ID_PATTERN.match(ut.id):
+                    add_err("invalid_id", f"U-turn id '{ut.id}' on road '{r.id}' must match [A-Za-z][A-Za-z0-9_]*.", "road", r.id)
+                if ut.id in seen_ut:
+                    add_err("duplicate_id", f"Duplicate U-turn id '{ut.id}' on road '{r.id}'.", "road", r.id)
+                seen_ut.add(ut.id)
+                if r.lanes_back < 1:
+                    add_err("uturn_requires_bidirectional", f"U-turn '{ut.id}' on road '{r.id}' requires a bi-directional road (lanes_back >= 1).", "road", r.id)
+                else:
+                    max_ut_lanes = min(r.lanes, r.lanes_back)
+                    if ut.lanes > max_ut_lanes:
+                        add_err(
+                            "uturn_too_many_lanes",
+                            f"U-turn '{ut.id}' on road '{r.id}' requests {ut.lanes} lane(s), but max is {max_ut_lanes}.",
+                            "road",
+                            r.id,
+                        )
+                if ut.position_m is not None and (ut.position_m < 5.0 or ut.position_m > length - 5.0):
+                    add_err(
+                        "uturn_out_of_bounds",
+                        f"U-turn '{ut.id}' position ({ut.position_m}m) must be at least 5m from both ends of road '{r.id}' ({length:.1f}m).",
+                        "road",
+                        r.id,
+                    )
 
     # 3. Traffic light junctions need >= 2 connected roads
     for j in project.junctions:
@@ -364,8 +547,6 @@ def validate_network(project: NetworkProject) -> List[ValidationIssue]:
             add_err("duplicate_id", f"Duplicate flow id '{flow.id}'.", "flow", flow.id)
         seen_flows.add(flow.id)
 
-        if flow.from_junction == flow.to_junction:
-            add_err("same_origin_dest", f"Flow '{flow.id}' origin and destination cannot be the same ('{flow.from_junction}').", "flow", flow.id)
         if flow.from_junction not in junctions_by_id:
             add_err("unknown_junction", f"Flow '{flow.id}' references unknown origin junction '{flow.from_junction}'.", "flow", flow.id)
         else:

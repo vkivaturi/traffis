@@ -254,6 +254,12 @@ class UserNetworkScenario(BaseScenario):
                     mid_x = (pts[0][0] + pts[-1][0]) / 2.0
                     mid_y = (pts[0][1] + pts[-1][1]) / 2.0 + 10.0
                     callouts.append(MapCallout(text=obs.label, x=round(mid_x, 1), y=round(mid_y, 1)))
+        for r in self.project.roads:
+            if r.uturns:
+                pts = road_polyline(r, junctions_by_id)
+                mid_x = (pts[0][0] + pts[-1][0]) / 2.0
+                mid_y = (pts[0][1] + pts[-1][1]) / 2.0 - 12.0
+                callouts.append(MapCallout(text="U-TURN", x=round(mid_x, 1), y=round(mid_y, 1)))
 
         lanes_meta = [
             {
@@ -380,6 +386,7 @@ class UserNetworkScenario(BaseScenario):
         self.depart_time: Dict[str, float] = {}
         self.free_flow_s: Dict[str, float] = {}
         self.route_length_m: Dict[str, float] = {}
+        self.uturn_count = 0
         self.teleports = 0
 
     def reset_state(self) -> None:
@@ -415,6 +422,8 @@ class UserNetworkScenario(BaseScenario):
                 self.depart_time[vid] = now
 
         for vid in traci.simulation.getArrivedIDList():
+            if vid.startswith("ut_"):
+                self.uturn_count += 1
             fid = self._flow_id_of(vid)
             if not fid:
                 continue
@@ -502,6 +511,6 @@ class UserNetworkScenario(BaseScenario):
             od=od,
             entry_queues=entry_queues,
             roundabout_occupancy=0,
-            uturn_count=0,
+            uturn_count=self.uturn_count,
             teleports=self.teleports,
         )

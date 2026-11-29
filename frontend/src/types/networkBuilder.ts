@@ -4,6 +4,16 @@ export type DriveSide = 'left' | 'right';
 export type JunctionType = 'priority' | 'right_before_left' | 'allway_stop' | 'traffic_light';
 export type ObstacleKind = 'blockage' | 'lane_closure';
 export type RoadDirection = 'forward' | 'backward';
+export type UTurnDirection = 'forward' | 'backward' | 'both';
+export type BendPoint = [number, number] | [number, number, number];
+
+export interface UTurnDef {
+  id: string;
+  direction: UTurnDirection;
+  lanes: number;
+  position_m?: number | null;
+  vehs_per_hour?: number;
+}
 
 export interface NetworkSettings {
   drive_side: DriveSide;
@@ -26,7 +36,9 @@ export interface RoadDef {
   lanes: number;
   lanes_back: number;
   speed_kmh?: number | null;
-  points: [number, number][];
+  median_width_m?: number;
+  points: BendPoint[];
+  uturns?: UTurnDef[];
   name?: string | null;
 }
 
