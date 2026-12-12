@@ -36,7 +36,7 @@ from .schema import (
 
 logger = logging.getLogger("network_compiler")
 
-COMPILER_VERSION = "7"
+COMPILER_VERSION = "9"
 
 
 def write_text_safe(path: Path, content: str) -> None:
@@ -281,8 +281,10 @@ def _build_road_layout(project: NetworkProject) -> _RoadLayout:
             for lane in range(r.lanes_back):
                 connections.append(_ConnSpec(b_in.id, b_out.id, lane, lane))
 
-            # U-turn connections use innermost (median-side) lanes: highest lane indices
+            # U-turn connections use innermost (median-side) lanes: highest lane indices.
+            # Reduce speed through the U-turn to 50% of the road's speed limit.
             ut_lanes = min(ut.lanes, r.lanes, r.lanes_back)
+            uturn_speed_ms = max(2.0, round(speed_ms * 0.5, 2))
             if ut.direction in ("forward", "both"):
                 for k in range(ut_lanes):
                     connections.append(
@@ -291,7 +293,7 @@ def _build_road_layout(project: NetworkProject) -> _RoadLayout:
                             b_out.id,
                             r.lanes - 1 - k,
                             r.lanes_back - 1 - k,
-                            speed_ms=8.33,
+                            speed_ms=uturn_speed_ms,
                             pass_priority=True,
                             cont_pos=0.0,
                         )
@@ -304,7 +306,7 @@ def _build_road_layout(project: NetworkProject) -> _RoadLayout:
                             f_out.id,
                             r.lanes_back - 1 - k,
                             r.lanes - 1 - k,
-                            speed_ms=8.33,
+                            speed_ms=uturn_speed_ms,
                             pass_priority=True,
                             cont_pos=0.0,
                         )
@@ -754,13 +756,16 @@ def _write_rou_xml(
     if blockages:
         lines.append("")
 
+    is_chaotic = project.settings.driving_style == "chaotic"
+    depart_pos_lat_attr = ' departPosLat="random"' if is_chaotic else ""
+    depart_lane_val = "random" if is_chaotic else "best"
     for flow in project.demand.flows:
         if flow.vehs_per_hour <= 0 or flow.id not in flow_routes:
             continue
         lines.append(
             f'    <flow id={quoteattr(flow.id)} route={quoteattr(f"r_{flow.id}")} type="user_mix" '
             f'begin="0" end="100000" vehsPerHour="{flow.vehs_per_hour:g}" '
-            f'departLane="best" departSpeed="desired"/>'
+            f'departLane="{depart_lane_val}"{depart_pos_lat_attr} departSpeed="desired"/>'
         )
     for utf in layout.uturn_flows:
         lines.append(

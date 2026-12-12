@@ -63,6 +63,93 @@ interface NetworkEditorPageProps {
   preferredNetworkId?: string | null;
 }
 
+interface NumericInputProps {
+  value: number;
+  min?: number;
+  max?: number;
+  step?: number;
+  fallback?: number;
+  onCommit: (value: number) => void;
+  className?: string;
+  style?: React.CSSProperties;
+  title?: string;
+}
+
+const NumericInput: React.FC<NumericInputProps> = ({
+  value,
+  min,
+  max,
+  step,
+  fallback,
+  onCommit,
+  className,
+  style,
+  title,
+}) => {
+  const [isFocused, setIsFocused] = useState(false);
+  const [draft, setDraft] = useState(() => String(value));
+
+  const clamp = (n: number): number => {
+    let out = n;
+    if (min !== undefined) out = Math.max(min, out);
+    if (max !== undefined) out = Math.min(max, out);
+    return out;
+  };
+
+  const commitDraft = (raw: string) => {
+    const trimmed = raw.trim();
+    const parsed = trimmed === '' ? Number.NaN : Number(trimmed);
+    const base = Number.isFinite(parsed) ? parsed : (fallback ?? value);
+    const next = clamp(base);
+    if (next !== value) {
+      onCommit(next);
+    }
+  };
+
+  return (
+    <input
+      type="number"
+      min={min}
+      max={max}
+      step={step}
+      value={isFocused ? draft : String(value)}
+      onFocus={() => {
+        setDraft(String(value));
+        setIsFocused(true);
+      }}
+      onChange={(e) => {
+        const raw = e.target.value;
+        setDraft(raw);
+        if (raw.trim() === '') return;
+        const parsed = Number(raw);
+        if (!Number.isFinite(parsed)) return;
+        const inMin = min === undefined || parsed >= min;
+        const inMax = max === undefined || parsed <= max;
+        if (inMin && inMax) {
+          onCommit(parsed);
+        }
+      }}
+      onBlur={() => {
+        commitDraft(draft);
+        setIsFocused(false);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          commitDraft(draft);
+          setIsFocused(false);
+          e.currentTarget.blur();
+        } else if (e.key === 'Escape') {
+          setIsFocused(false);
+          e.currentTarget.blur();
+        }
+      }}
+      className={className}
+      style={style}
+      title={title}
+    />
+  );
+};
+
 const LAST_NETWORK_STORAGE_KEY = 'traffis_last_editor_network_id';
 const GRID_STEP_M = 10;
 
@@ -1777,12 +1864,9 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                 <div className="ne-grid-2">
                   <label className="ne-field">
                     <span className="ne-field-label">X (m)</span>
-                    <input
-                      type="number"
+                    <NumericInput
                       value={selectedJunction.x}
-                      onChange={(e) => {
-                        const x = Number(e.target.value);
-                        if (!Number.isFinite(x)) return;
+                      onCommit={(x) => {
                         commitProject((prev) => ({
                           ...prev,
                           junctions: prev.junctions.map((j) =>
@@ -1795,12 +1879,9 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                   </label>
                   <label className="ne-field">
                     <span className="ne-field-label">Y (m)</span>
-                    <input
-                      type="number"
+                    <NumericInput
                       value={selectedJunction.y}
-                      onChange={(e) => {
-                        const y = Number(e.target.value);
-                        if (!Number.isFinite(y)) return;
+                      onCommit={(y) => {
                         commitProject((prev) => ({
                           ...prev,
                           junctions: prev.junctions.map((j) =>
@@ -1854,13 +1935,12 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                     <span className="ne-field-label">
                       Lanes ({selectedRoad.from}→{selectedRoad.to})
                     </span>
-                    <input
-                      type="number"
+                    <NumericInput
                       min={1}
                       max={8}
+                      fallback={1}
                       value={selectedRoad.lanes}
-                      onChange={(e) => {
-                        const lanes = Math.max(1, Math.min(8, Number(e.target.value) || 1));
+                      onCommit={(lanes) => {
                         commitProject((prev) => ({
                           ...prev,
                           roads: prev.roads.map((r) =>
@@ -1874,13 +1954,12 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
 
                   <label className="ne-field">
                     <span className="ne-field-label">Lanes Back (0=one-way)</span>
-                    <input
-                      type="number"
+                    <NumericInput
                       min={0}
                       max={8}
+                      fallback={0}
                       value={selectedRoad.lanes_back}
-                      onChange={(e) => {
-                        const lanes_back = Math.max(0, Math.min(8, Number(e.target.value) || 0));
+                      onCommit={(lanes_back) => {
                         commitProject((prev) => ({
                           ...prev,
                           roads: prev.roads.map((r) =>
@@ -1895,13 +1974,12 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
 
                 <label className="ne-field">
                   <span className="ne-field-label">Speed Limit (km/h)</span>
-                  <input
-                    type="number"
+                  <NumericInput
                     min={5}
                     max={150}
+                    fallback={project.settings.default_speed_kmh}
                     value={selectedRoad.speed_kmh ?? project.settings.default_speed_kmh}
-                    onChange={(e) => {
-                      const speed_kmh = Math.max(5, Math.min(150, Number(e.target.value) || 50));
+                    onCommit={(speed_kmh) => {
                       commitProject((prev) => ({
                         ...prev,
                         roads: prev.roads.map((r) =>
@@ -1916,14 +1994,13 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                 {selectedRoad.lanes_back > 0 && (
                   <label className="ne-field">
                     <span className="ne-field-label">Median Divider Width (m)</span>
-                    <input
-                      type="number"
+                    <NumericInput
                       min={0}
                       max={20}
                       step={0.5}
+                      fallback={0}
                       value={selectedRoad.median_width_m ?? 0}
-                      onChange={(e) => {
-                        const median_width_m = Math.max(0, Math.min(20, Number(e.target.value) || 0));
+                      onCommit={(median_width_m) => {
                         commitProject((prev) => ({
                           ...prev,
                           roads: prev.roads.map((r) =>
@@ -2031,13 +2108,12 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                               }}
                               style={{ flex: 1 }}
                             />
-                            <input
-                              type="number"
+                            <NumericInput
                               min={0}
                               max={500}
+                              fallback={0}
                               value={radius}
-                              onChange={(e) => {
-                                const nextRad = Math.max(0, Math.min(500, Number(e.target.value) || 0));
+                              onCommit={(nextRad) => {
                                 commitProject((prev) => ({
                                   ...prev,
                                   roads: prev.roads.map((r) =>
@@ -2167,13 +2243,12 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                           <div className="ne-grid-2">
                             <label className="ne-field">
                               <span className="ne-field-label">U-Turn Lanes</span>
-                              <input
-                                type="number"
+                              <NumericInput
                                 min={1}
                                 max={maxLanes}
+                                fallback={1}
                                 value={ut.lanes}
-                                onChange={(e) => {
-                                  const lanes = Math.max(1, Math.min(maxLanes, Number(e.target.value) || 1));
+                                onCommit={(lanes) => {
                                   commitProject((prev) => ({
                                     ...prev,
                                     roads: prev.roads.map((r) =>
@@ -2193,12 +2268,11 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                             </label>
                             <label className="ne-field">
                               <span className="ne-field-label">Position (m)</span>
-                              <input
-                                type="number"
+                              <NumericInput
                                 min={5}
-                                value={ut.position_m ?? ''}
-                                onChange={(e) => {
-                                  const position_m = Math.max(5, Number(e.target.value) || 5);
+                                fallback={5}
+                                value={ut.position_m ?? 5}
+                                onCommit={(position_m) => {
                                   commitProject((prev) => ({
                                     ...prev,
                                     roads: prev.roads.map((r) =>
@@ -2369,13 +2443,12 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
 
                                 <label className="ne-field">
                                   <span className="ne-field-label">Lane (0=kerb)</span>
-                                  <input
-                                    type="number"
+                                  <NumericInput
                                     min={0}
                                     max={maxLaneIdx}
+                                    fallback={0}
                                     value={obs.lane}
-                                    onChange={(e) => {
-                                      const lane = Math.max(0, Math.min(maxLaneIdx, Number(e.target.value) || 0));
+                                    onCommit={(lane) => {
                                       commitProject((prev) => ({
                                         ...prev,
                                         obstacles: prev.obstacles.map((o) =>
@@ -2392,13 +2465,12 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                                 <div className="ne-grid-2">
                                   <label className="ne-field">
                                     <span className="ne-field-label">Position (m)</span>
-                                    <input
-                                      type="number"
+                                    <NumericInput
                                       min={0}
                                       max={Math.max(10, Math.round(roadLen - 5))}
+                                      fallback={0}
                                       value={obs.position_m ?? 0}
-                                      onChange={(e) => {
-                                        const position_m = Math.max(0, Number(e.target.value) || 0);
+                                      onCommit={(position_m) => {
                                         commitProject((prev) => ({
                                           ...prev,
                                           obstacles: prev.obstacles.map((o) =>
@@ -2411,13 +2483,12 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                                   </label>
                                   <label className="ne-field">
                                     <span className="ne-field-label">Length (m)</span>
-                                    <input
-                                      type="number"
+                                    <NumericInput
                                       min={2}
                                       max={100}
+                                      fallback={10}
                                       value={obs.length_m ?? 10}
-                                      onChange={(e) => {
-                                        const length_m = Math.max(2, Math.min(100, Number(e.target.value) || 10));
+                                      onCommit={(length_m) => {
                                         commitProject((prev) => ({
                                           ...prev,
                                           obstacles: prev.obstacles.map((o) =>
@@ -2472,13 +2543,12 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                 <div className="ne-grid-2">
                   <label className="ne-field">
                     <span className="ne-field-label">Width (m)</span>
-                    <input
-                      type="number"
+                    <NumericInput
                       min={5}
                       max={500}
+                      fallback={60}
                       value={selectedLandmark.width_m}
-                      onChange={(e) => {
-                        const width_m = Math.max(5, Math.min(500, Number(e.target.value) || 60));
+                      onCommit={(width_m) => {
                         commitProject((prev) => ({
                           ...prev,
                           landmarks: (prev.landmarks ?? []).map((lm) =>
@@ -2491,13 +2561,12 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                   </label>
                   <label className="ne-field">
                     <span className="ne-field-label">Height (m)</span>
-                    <input
-                      type="number"
+                    <NumericInput
                       min={5}
                       max={500}
+                      fallback={30}
                       value={selectedLandmark.height_m}
-                      onChange={(e) => {
-                        const height_m = Math.max(5, Math.min(500, Number(e.target.value) || 30));
+                      onCommit={(height_m) => {
                         commitProject((prev) => ({
                           ...prev,
                           landmarks: (prev.landmarks ?? []).map((lm) =>
@@ -2513,12 +2582,9 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                 <div className="ne-grid-2">
                   <label className="ne-field">
                     <span className="ne-field-label">X (m)</span>
-                    <input
-                      type="number"
+                    <NumericInput
                       value={selectedLandmark.x}
-                      onChange={(e) => {
-                        const x = Number(e.target.value);
-                        if (!Number.isFinite(x)) return;
+                      onCommit={(x) => {
                         commitProject((prev) => ({
                           ...prev,
                           landmarks: (prev.landmarks ?? []).map((lm) =>
@@ -2531,12 +2597,9 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                   </label>
                   <label className="ne-field">
                     <span className="ne-field-label">Y (m)</span>
-                    <input
-                      type="number"
+                    <NumericInput
                       value={selectedLandmark.y}
-                      onChange={(e) => {
-                        const y = Number(e.target.value);
-                        if (!Number.isFinite(y)) return;
+                      onCommit={(y) => {
                         commitProject((prev) => ({
                           ...prev,
                           landmarks: (prev.landmarks ?? []).map((lm) =>
@@ -2646,13 +2709,12 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
 
                   <label className="ne-field">
                     <span className="ne-field-label">Default km/h</span>
-                    <input
-                      type="number"
+                    <NumericInput
                       min={5}
                       max={150}
+                      fallback={50}
                       value={project.settings.default_speed_kmh}
-                      onChange={(e) => {
-                        const default_speed_kmh = Number(e.target.value) || 50;
+                      onCommit={(default_speed_kmh) => {
                         commitProject((prev) => ({
                           ...prev,
                           settings: { ...prev.settings, default_speed_kmh },
@@ -2923,14 +2985,13 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                             </option>
                           ))}
                         </select>
-                        <input
-                          type="number"
+                        <NumericInput
                           min={0}
                           max={15000}
                           step={50}
+                          fallback={0}
                           value={flow.vehs_per_hour}
-                          onChange={(e) => {
-                            const vph = Math.max(0, Number(e.target.value) || 0);
+                          onCommit={(vph) => {
                             commitProject((prev) => ({
                               ...prev,
                               demand: {

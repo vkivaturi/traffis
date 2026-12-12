@@ -172,8 +172,8 @@ class TestCompilerAndStore(unittest.TestCase):
             con_file = bdir / "curved_uturn.con.xml"
             self.assertTrue(con_file.is_file())
             con_xml = con_file.read_text(encoding="utf-8")
-            # Forward inner lane (1) connects to backward inner lane (1)
-            self.assertIn('from="A_B_f_0" to="A_B_b_1" fromLane="1" toLane="1"', con_xml)
+            # Forward inner lane (1) connects to backward inner lane (1) at 50% of road speed (50 km/h -> 6.94 m/s)
+            self.assertIn('from="A_B_f_0" to="A_B_b_1" fromLane="1" toLane="1" speed="6.94"', con_xml)
 
     def test_driving_style_profiles_compile(self):
         for style, expected_token in (
