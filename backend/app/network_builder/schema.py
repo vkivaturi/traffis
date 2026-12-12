@@ -239,11 +239,16 @@ class RoadDef(BaseModel):
     name: Optional[str] = None
 
 
+SignalControllerType = Literal["auto", "static", "actuated", "delay_based"]
+
+
 class SignalPhaseDef(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     approaches: List[str] = Field(default_factory=list)
     green_s: float = Field(default=30.0, ge=1.0, le=300.0)
+    min_s: Optional[float] = Field(default=None, ge=1.0, le=300.0)
+    max_s: Optional[float] = Field(default=None, ge=1.0, le=300.0)
     name: Optional[str] = None
 
 
@@ -251,9 +256,12 @@ class SignalPlanDef(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     junction: str
+    controller: SignalControllerType = "static"
     amber_s: float = Field(default=3.0, ge=0.0, le=15.0)
     all_red_s: float = Field(default=2.0, ge=0.0, le=15.0)
     offset_s: float = Field(default=0.0, ge=0.0, le=600.0)
+    max_gap_s: float = Field(default=3.0, ge=0.5, le=30.0)
+    free_turn_approaches: List[str] = Field(default_factory=list)
     phases: List[SignalPhaseDef] = Field(default_factory=list)
 
 
@@ -605,9 +613,32 @@ def validate_network(project: NetworkProject) -> List[ValidationIssue]:
                 "signal",
                 sig.junction,
             )
-        if not sig.phases:
+        if sig.controller != "auto" and not sig.phases:
             add_err("empty_signal_plan", f"Signal plan for junction '{sig.junction}' must have at least 1 phase.", "signal", sig.junction)
+        for rid in sig.free_turn_approaches:
+            road = roads_by_id.get(rid)
+            if road is None:
+                add_err(
+                    "unknown_road",
+                    f"Signal plan '{sig.junction}' free-turn references unknown road '{rid}'.",
+                    "signal",
+                    sig.junction,
+                )
+            elif incoming_edge_for_road_at_junction(road, sig.junction) is None:
+                add_err(
+                    "approach_not_entering",
+                    f"Free-turn road '{rid}' does not enter junction '{sig.junction}'.",
+                    "signal",
+                    sig.junction,
+                )
         for p_idx, phase in enumerate(sig.phases):
+            if phase.min_s is not None and phase.max_s is not None and phase.min_s > phase.max_s:
+                add_err(
+                    "invalid_phase_bounds",
+                    f"Signal plan '{sig.junction}' phase {p_idx + 1} min_s ({phase.min_s}s) cannot exceed max_s ({phase.max_s}s).",
+                    "signal",
+                    sig.junction,
+                )
             if not phase.approaches:
                 add_err(
                     "empty_phase_approaches",

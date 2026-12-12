@@ -333,6 +333,96 @@ class TestHeadlessSumoSmoke(unittest.TestCase):
                     traci.main._connections.pop("default", None)
                     traci.main._connections.pop("", None)
 
+    def test_signal_controllers_and_free_left_compile_and_run(self):
+        demo_path = Path(__file__).resolve().parents[1] / "app" / "network_builder" / "examples" / "demo_corridor" / "network.json"
+        base_data = json.loads(demo_path.read_text(encoding="utf-8"))
+
+        # 1. Actuated controller with free-left & min/max bounds compiles and runs in SUMO
+        act_data = json.loads(json.dumps(base_data))
+        act_data["id"] = "sig_actuated_test"
+        act_data["signals"] = [
+            {
+                "junction": "J1",
+                "controller": "actuated",
+                "amber_s": 3,
+                "all_red_s": 2,
+                "offset_s": 5,
+                "max_gap_s": 2.5,
+                "free_turn_approaches": ["W_J1"],
+                "phases": [
+                    {"approaches": ["W_J1", "J1_J2"], "green_s": 25, "min_s": 10, "max_s": 45},
+                    {"approaches": ["N1_J1", "S1_J1"], "green_s": 20, "min_s": 8, "max_s": 35},
+                ],
+            }
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            net_json = Path(tmp) / "network.json"
+            net_json.write_text(json.dumps(act_data), encoding="utf-8")
+            scenario = UserNetworkScenario(net_json, build_dir=Path(tmp) / "build")
+            scenario.reload_settings()
+            tll_xml = (Path(tmp) / "build" / "sig_actuated_test.tll.xml").read_text(encoding="utf-8")
+            self.assertIn('type="actuated"', tll_xml)
+            self.assertIn('offset="5"', tll_xml)
+            self.assertIn('<param key="max-gap" value="2.5"/>', tll_xml)
+            self.assertIn('minDur="10" maxDur="45"', tll_xml)
+            # Free-left on R_W_J1 means all-red phase still has at least one 'g'
+            self.assertRegex(tll_xml, r'duration="2" state="[^"]*g[^"]*"')
+
+            cmd = [
+                settings.SUMO_BINARY,
+                "-c",
+                scenario.sumocfg_file,
+                "--step-length",
+                str(settings.STEP_LENGTH),
+                "--start",
+                "--quit-on-end",
+                "--no-step-log",
+                "true",
+                "--no-warnings",
+                "true",
+            ]
+            traci.start(cmd, stdout=subprocess.DEVNULL)
+            try:
+                scenario.reset_state()
+                for _ in range(50):
+                    traci.simulationStep()
+                    scenario.on_step()
+                tl_state = scenario.get_traffic_light_data()
+                self.assertIsNotNone(tl_state)
+                self.assertTrue(len(tl_state.signal_groups) >= 3)
+            finally:
+                try:
+                    traci.close(wait=False)
+                except Exception:
+                    pass
+                if hasattr(traci.main, "_connections"):
+                    traci.main._connections.pop("default", None)
+                    traci.main._connections.pop("", None)
+
+        # 2. Delay-based and Auto modes compile cleanly
+        for ctrl, expect_tll in (("delay_based", True), ("auto", False)):
+            d = json.loads(json.dumps(base_data))
+            d["id"] = f"sig_{ctrl}_test"
+            d["signals"] = [
+                {
+                    "junction": "J1",
+                    "controller": ctrl,
+                    "amber_s": 3,
+                    "all_red_s": 1,
+                    "offset_s": 0,
+                    "phases": [] if ctrl == "auto" else [{"approaches": ["W_J1", "J1_J2"], "green_s": 25}, {"approaches": ["N1_J1", "S1_J1"], "green_s": 20}],
+                }
+            ]
+            project = NetworkProject.model_validate(d)
+            self.assertEqual(validate_network(project), [])
+            with tempfile.TemporaryDirectory() as tmp:
+                res = compile_network(project, Path(tmp))
+                if expect_tll:
+                    self.assertIsNotNone(res.tll_file)
+                    self.assertIn(f'type="{ctrl}"', res.tll_file.read_text(encoding="utf-8"))
+                else:
+                    self.assertIsNone(res.tll_file)
+
 
 if __name__ == "__main__":
     unittest.main()

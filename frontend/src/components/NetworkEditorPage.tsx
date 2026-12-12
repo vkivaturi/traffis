@@ -24,6 +24,10 @@ import {
   AlertCircle,
   AlertTriangle,
   Plus,
+  ChevronUp,
+  ChevronDown,
+  Sparkles,
+  Zap,
 } from 'lucide-react';
 import type {
   BendPoint,
@@ -40,6 +44,9 @@ import type {
   ObstacleKind,
   RoadDef,
   RoadDirection,
+  SignalControllerType,
+  SignalPhaseDef,
+  SignalPlanDef,
   UTurnDef,
   UTurnDirection,
   ValidationIssue,
@@ -413,6 +420,73 @@ function computeNiceScaleMeters(zoom: number): { meters: number; pixels: number 
   return { meters: fallback, pixels: fallback * zoom };
 }
 
+interface IncomingApproachInfo {
+  road: RoadDef;
+  otherJunctionId: string;
+  angle: number;
+  label: string;
+}
+
+function getIncomingApproaches(
+  junctionId: string,
+  roads: RoadDef[],
+  junctionsById: Map<string, JunctionDef>
+): IncomingApproachInfo[] {
+  const j = junctionsById.get(junctionId);
+  const out: IncomingApproachInfo[] = [];
+  for (const r of roads) {
+    const entersForward = r.to === junctionId && r.lanes >= 1;
+    const entersBackward = r.from === junctionId && r.lanes_back >= 1;
+    if (!entersForward && !entersBackward) continue;
+    const otherId = entersForward ? r.from : r.to;
+    const other = junctionsById.get(otherId);
+    const angle =
+      j && other ? Math.atan2(other.y - j.y, other.x - j.x) : 0;
+    const roadTitle = r.name ? `${r.name} (${r.id})` : r.id;
+    out.push({
+      road: r,
+      otherJunctionId: otherId,
+      angle,
+      label: `${roadTitle} · from ${otherId}`,
+    });
+  }
+  return out;
+}
+
+function buildDefaultSignalPhases(
+  junctionId: string,
+  roads: RoadDef[],
+  junctionsById: Map<string, JunctionDef>
+): SignalPhaseDef[] {
+  const incoming = getIncomingApproaches(junctionId, roads, junctionsById);
+  if (incoming.length === 0) return [];
+  if (incoming.length === 4) {
+    // Pair most-opposite arms (angular separation closest to pi)
+    const [a0, a1, a2, a3] = incoming;
+    const angDiff = (x: number, y: number) => {
+      let d = Math.abs(x - y) % (2 * Math.PI);
+      if (d > Math.PI) d = 2 * Math.PI - d;
+      return Math.abs(Math.PI - d);
+    };
+    const candidates: [IncomingApproachInfo[], IncomingApproachInfo[], number][] = [
+      [[a0, a1], [a2, a3], angDiff(a0.angle, a1.angle) + angDiff(a2.angle, a3.angle)],
+      [[a0, a2], [a1, a3], angDiff(a0.angle, a2.angle) + angDiff(a1.angle, a3.angle)],
+      [[a0, a3], [a1, a2], angDiff(a0.angle, a3.angle) + angDiff(a1.angle, a2.angle)],
+    ];
+    candidates.sort((p, q) => p[2] - q[2]);
+    const [pair1, pair2] = candidates[0];
+    return [
+      { approaches: pair1.map((p) => p.road.id), green_s: 30, name: 'Phase 1' },
+      { approaches: pair2.map((p) => p.road.id), green_s: 30, name: 'Phase 2' },
+    ];
+  }
+  return incoming.map((inc, idx) => ({
+    approaches: [inc.road.id],
+    green_s: 25,
+    name: `Phase ${idx + 1}`,
+  }));
+}
+
 export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
   onBackToSimulator,
   onRunScenario,
@@ -436,6 +510,7 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
   const [canvasSize, setCanvasSize] = useState({ width: 900, height: 600 });
   const [cursorWorld, setCursorWorld] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [hoveredJunctionId, setHoveredJunctionId] = useState<string | null>(null);
+  const [previewPhaseIdx, setPreviewPhaseIdx] = useState<number | null>(null);
 
   // Validation, save & compiled geometry preview
   const [issues, setIssues] = useState<ValidationIssue[]>([]);
@@ -1473,6 +1548,42 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
       }
     }
 
+    // 4b. Live Signal Phase approach highlight overlay (when hovering/inspecting a phase)
+    if (selection?.kind === 'junction' && previewPhaseIdx !== null) {
+      const selJ = junctionsById.get(selection.id);
+      const selPlan = project.signals.find((s) => s.junction === selection.id);
+      const phase = selPlan?.phases[previewPhaseIdx];
+      if (selJ && selJ.type === 'traffic_light' && phase) {
+        const greenSet = new Set(phase.approaches);
+        const freeSet = new Set(selPlan.free_turn_approaches ?? []);
+        const incoming = getIncomingApproaches(selJ.id, project.roads, junctionsById);
+        for (const inc of incoming) {
+          const poly = getRoadPolyline(inc.road, junctionsById);
+          if (poly.length < 2) continue;
+          const isGreen = greenSet.has(inc.road.id);
+          const isFreeTurn = freeSet.has(inc.road.id);
+          // Highlight the portion of the incoming road approaching the junction
+          const drawPts = inc.road.to === selJ.id ? poly : [...poly].reverse();
+          ctx.save();
+          ctx.strokeStyle = isGreen
+            ? 'rgba(16, 185, 129, 0.85)'
+            : isFreeTurn
+            ? 'rgba(250, 204, 21, 0.7)'
+            : 'rgba(244, 63, 94, 0.78)';
+          ctx.lineWidth = Math.max(5, 7 * camera.zoom);
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.beginPath();
+          drawPts.forEach(([wx, wy], i) => {
+            if (i === 0) ctx.moveTo(sx(wx), sy(wy));
+            else ctx.lineTo(sx(wx), sy(wy));
+          });
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+    }
+
     // 5. Junction nodes
     for (const j of project.junctions) {
       const cx = sx(j.x);
@@ -1504,6 +1615,30 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
       ctx.fill();
       ctx.stroke();
 
+      // Mini traffic-light housing badge for signalised junctions
+      if (j.type === 'traffic_light') {
+        const bx = cx + radius + 5;
+        const by = cy - 11;
+        ctx.fillStyle = '#0f172a';
+        ctx.strokeStyle = '#475569';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, 9, 22, 3);
+        ctx.fill();
+        ctx.stroke();
+        const dots: [number, string][] = [
+          [by + 4.5, '#ef4444'],
+          [by + 11, '#f59e0b'],
+          [by + 17.5, '#10b981'],
+        ];
+        for (const [dy, col] of dots) {
+          ctx.fillStyle = col;
+          ctx.beginPath();
+          ctx.arc(bx + 4.5, dy, 2.2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
       // Label
       const tag = j.label && j.label !== j.id ? `${j.id} · ${j.label}` : j.id;
       ctx.font = '700 11px Inter, system-ui, sans-serif';
@@ -1523,6 +1658,7 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
     tool,
     roadStartJunctionId,
     hoveredJunctionId,
+    previewPhaseIdx,
     cursorWorld,
     errorElementIds,
     showCompiledPreview,
@@ -1544,6 +1680,144 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
     selection?.kind === 'landmark'
       ? (project.landmarks ?? []).find((lm) => lm.id === selection.id) ?? null
       : null;
+
+  const selectedSignalPlan = useMemo(() => {
+    if (!selectedJunction || selectedJunction.type !== 'traffic_light') return null;
+    return project.signals.find((s) => s.junction === selectedJunction.id) ?? null;
+  }, [project.signals, selectedJunction]);
+
+  const upsertSignalPlan = useCallback(
+    (junctionId: string, updater: (prevPlan: SignalPlanDef | null) => SignalPlanDef | null) => {
+      commitProject((prev) => {
+        const existing = prev.signals.find((s) => s.junction === junctionId) ?? null;
+        const nextPlan = updater(existing);
+        const others = prev.signals.filter((s) => s.junction !== junctionId);
+        return {
+          ...prev,
+          signals: nextPlan ? [...others, nextPlan] : others,
+        };
+      });
+    },
+    [commitProject]
+  );
+
+  const splitRoadWithSignal = useCallback(
+    (road: RoadDef) => {
+      const poly = getRoadPolyline(road, junctionsById);
+      const totalLen = polylineLength(poly);
+      if (totalLen < 20) {
+        setStatusMessage('Road must be at least 20m long to insert a traffic signal.');
+        return;
+      }
+      const midDist = totalLen / 2;
+      const [rawMx, rawMy] = pointAtDistance(poly, midDist);
+      const mx = snapCoord(rawMx);
+      const my = snapCoord(rawMy);
+
+      const existingJIds = new Set(project.junctions.map((j) => j.id));
+      const newJId = nextUniqueId('S', existingJIds);
+
+      const existingRIds = new Set(project.roads.map((r) => r.id));
+      existingRIds.delete(road.id);
+      const rAId = nextUniqueId(`${road.id}_a`, existingRIds);
+      existingRIds.add(rAId);
+      const rBId = nextUniqueId(`${road.id}_b`, existingRIds);
+
+      // Partition any bend points between first half and second half based on distance along polyline
+      const ptsA: BendPoint[] = [];
+      const ptsB: BendPoint[] = [];
+      const startJ = junctionsById.get(road.from);
+      if (startJ && road.points.length > 0) {
+        let cum = 0;
+        let prevX = startJ.x;
+        let prevY = startJ.y;
+        for (const bp of road.points) {
+          cum += Math.hypot(bp[0] - prevX, bp[1] - prevY);
+          prevX = bp[0];
+          prevY = bp[1];
+          if (cum < midDist) ptsA.push(bp);
+          else ptsB.push(bp);
+        }
+      }
+
+      const newJunction: JunctionDef = {
+        id: newJId,
+        x: mx,
+        y: my,
+        type: 'traffic_light',
+        label: `Signal ${newJId}`,
+      };
+
+      const roadA: RoadDef = {
+        id: rAId,
+        from: road.from,
+        to: newJId,
+        lanes: road.lanes,
+        lanes_back: road.lanes_back,
+        speed_kmh: road.speed_kmh,
+        median_width_m: road.median_width_m,
+        points: ptsA,
+        uturns: [],
+        name: road.name ? `${road.name} (A)` : null,
+      };
+      const roadB: RoadDef = {
+        id: rBId,
+        from: newJId,
+        to: road.to,
+        lanes: road.lanes,
+        lanes_back: road.lanes_back,
+        speed_kmh: road.speed_kmh,
+        median_width_m: road.median_width_m,
+        points: ptsB,
+        uturns: [],
+        name: road.name ? `${road.name} (B)` : null,
+      };
+
+      commitProject((prev) => {
+        const nextRoads = prev.roads.flatMap((r) => (r.id === road.id ? [roadA, roadB] : [r]));
+        // Update any existing signal plans at road.from or road.to that referenced road.id
+        const nextSignals = prev.signals.map((sig) => {
+          const replacement =
+            sig.junction === road.from ? rAId : sig.junction === road.to ? rBId : null;
+          if (!replacement) return sig;
+          return {
+            ...sig,
+            free_turn_approaches: (sig.free_turn_approaches ?? []).map((rid) =>
+              rid === road.id ? replacement : rid
+            ),
+            phases: sig.phases.map((p) => ({
+              ...p,
+              approaches: p.approaches.map((rid) => (rid === road.id ? replacement : rid)),
+            })),
+          };
+        });
+        // Re-map obstacles on the split road to the appropriate half
+        const nextObstacles = prev.obstacles.map((obs) => {
+          if (obs.road !== road.id) return obs;
+          const pos = obs.position_m ?? 0;
+          if (obs.direction === 'forward') {
+            return pos < midDist
+              ? { ...obs, road: rAId }
+              : { ...obs, road: rBId, position_m: Math.max(0, Math.round(pos - midDist)) };
+          }
+          return pos < midDist
+            ? { ...obs, road: rBId }
+            : { ...obs, road: rAId, position_m: Math.max(0, Math.round(pos - midDist)) };
+        });
+        return {
+          ...prev,
+          junctions: [...prev.junctions, newJunction],
+          roads: nextRoads,
+          signals: nextSignals,
+          obstacles: nextObstacles,
+        };
+      });
+
+      setSelection({ kind: 'junction', id: newJId });
+      setStatusMessage(`Inserted traffic signal '${newJId}' on road '${road.id}'.`);
+    },
+    [project.junctions, project.roads, junctionsById, snapCoord, commitProject]
+  );
 
   const scaleBar = computeNiceScaleMeters(camera.zoom);
 
@@ -1845,11 +2119,16 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                     value={selectedJunction.type}
                     onChange={(e) => {
                       const nextType = e.target.value as JunctionType;
+                      setPreviewPhaseIdx(null);
                       commitProject((prev) => ({
                         ...prev,
                         junctions: prev.junctions.map((j) =>
                           j.id === selectedJunction.id ? { ...j, type: nextType } : j
                         ),
+                        signals:
+                          nextType === 'traffic_light'
+                            ? prev.signals
+                            : prev.signals.filter((s) => s.junction !== selectedJunction.id),
                       }));
                     }}
                     className="ne-select ne-select-full"
@@ -1893,6 +2172,572 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                     />
                   </label>
                 </div>
+
+                {/* Traffic Signal Plan Configuration */}
+                {selectedJunction.type === 'traffic_light' && (() => {
+                  const incoming = getIncomingApproaches(
+                    selectedJunction.id,
+                    project.roads,
+                    junctionsById
+                  );
+                  const controller: SignalControllerType =
+                    selectedSignalPlan?.controller ?? 'auto';
+                  const isAdaptive = controller === 'actuated' || controller === 'delay_based';
+                  const phases = selectedSignalPlan?.phases ?? [];
+                  const amberS = selectedSignalPlan?.amber_s ?? 3;
+                  const allRedS = selectedSignalPlan?.all_red_s ?? 2;
+                  const offsetS = selectedSignalPlan?.offset_s ?? 0;
+                  const maxGapS = selectedSignalPlan?.max_gap_s ?? 3;
+                  const freeTurns = selectedSignalPlan?.free_turn_approaches ?? [];
+                  const totalCycleS = phases.reduce(
+                    (acc, p) => acc + p.green_s + amberS + allRedS,
+                    0
+                  );
+                  const freeTurnLabel =
+                    project.settings.drive_side === 'left'
+                      ? 'Free Left (yield on red)'
+                      : 'Free Right (yield on red)';
+
+                  const ensureCustomPlan = (
+                    nextCtrl: SignalControllerType,
+                    prevPlan: SignalPlanDef | null
+                  ): SignalPlanDef => {
+                    const basePhases =
+                      prevPlan && prevPlan.phases.length > 0
+                        ? prevPlan.phases
+                        : buildDefaultSignalPhases(
+                            selectedJunction.id,
+                            project.roads,
+                            junctionsById
+                          );
+                    return {
+                      junction: selectedJunction.id,
+                      controller: nextCtrl,
+                      amber_s: prevPlan?.amber_s ?? 3,
+                      all_red_s: prevPlan?.all_red_s ?? 2,
+                      offset_s: prevPlan?.offset_s ?? 0,
+                      max_gap_s: prevPlan?.max_gap_s ?? 3,
+                      free_turn_approaches: prevPlan?.free_turn_approaches ?? [],
+                      phases: basePhases,
+                    };
+                  };
+
+                  return (
+                    <div className="ne-subtle-divider">
+                      <div className="ne-section-head">
+                        <span className="ne-field-label" style={{ color: '#fbbf24' }}>
+                          Traffic Signal Plan
+                        </span>
+                        {controller !== 'auto' && incoming.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const generated = buildDefaultSignalPhases(
+                                selectedJunction.id,
+                                project.roads,
+                                junctionsById
+                              );
+                              upsertSignalPlan(selectedJunction.id, (prevPlan) => ({
+                                ...ensureCustomPlan(controller, prevPlan),
+                                phases: generated,
+                              }));
+                            }}
+                            className="ne-link-btn ne-link-sky"
+                            title="Auto-generate phases from connected roads"
+                          >
+                            <Sparkles size={11} />
+                            Auto Phases
+                          </button>
+                        )}
+                      </div>
+
+                      <label className="ne-field">
+                        <span className="ne-field-label">SUMO Controller Mode</span>
+                        <select
+                          value={controller}
+                          onChange={(e) => {
+                            const nextCtrl = e.target.value as SignalControllerType;
+                            setPreviewPhaseIdx(null);
+                            if (nextCtrl === 'auto') {
+                              upsertSignalPlan(selectedJunction.id, () => null);
+                            } else {
+                              upsertSignalPlan(selectedJunction.id, (prevPlan) =>
+                                ensureCustomPlan(nextCtrl, prevPlan)
+                              );
+                            }
+                          }}
+                          className="ne-select ne-select-full"
+                        >
+                          <option value="auto">Auto (SUMO Default)</option>
+                          <option value="static">Fixed-Time (SUMO static)</option>
+                          <option value="actuated">Actuated (SUMO gap-based)</option>
+                          <option value="delay_based">Delay-Based (SUMO adaptive)</option>
+                        </select>
+                      </label>
+
+                      {controller === 'auto' ? (
+                        <div
+                          style={{
+                            padding: '8px',
+                            borderRadius: '7px',
+                            border: '1px solid #1e293b',
+                            backgroundColor: '#0b1120',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '8px',
+                          }}
+                        >
+                          <div style={{ fontSize: '11px', color: '#94a3b8', lineHeight: 1.4 }}>
+                            SUMO automatically generates a safe multi-phase timing plan from this
+                            junction&apos;s geometry.
+                          </div>
+                          {incoming.length >= 2 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                upsertSignalPlan(selectedJunction.id, (prevPlan) =>
+                                  ensureCustomPlan('static', prevPlan)
+                                );
+                              }}
+                              className="ne-btn"
+                              style={{ justifyContent: 'center' }}
+                            >
+                              <Sparkles size={12} />
+                              Customize Phases
+                            </button>
+                          )}
+                        </div>
+                      ) : (
+                        <>
+                          {/* Global Timing Parameters */}
+                          <div className="ne-grid-2">
+                            <label className="ne-field">
+                              <span className="ne-field-label">Amber (s)</span>
+                              <NumericInput
+                                min={0}
+                                max={15}
+                                fallback={3}
+                                value={amberS}
+                                onCommit={(amber_s) =>
+                                  upsertSignalPlan(selectedJunction.id, (prevPlan) => ({
+                                    ...ensureCustomPlan(controller, prevPlan),
+                                    amber_s,
+                                  }))
+                                }
+                                className="ne-input ne-input-full ne-mono"
+                              />
+                            </label>
+                            <label className="ne-field">
+                              <span className="ne-field-label">All-Red (s)</span>
+                              <NumericInput
+                                min={0}
+                                max={15}
+                                fallback={2}
+                                value={allRedS}
+                                onCommit={(all_red_s) =>
+                                  upsertSignalPlan(selectedJunction.id, (prevPlan) => ({
+                                    ...ensureCustomPlan(controller, prevPlan),
+                                    all_red_s,
+                                  }))
+                                }
+                                className="ne-input ne-input-full ne-mono"
+                              />
+                            </label>
+                          </div>
+
+                          <div className="ne-grid-2">
+                            <label className="ne-field">
+                              <span className="ne-field-label">Offset (s)</span>
+                              <NumericInput
+                                min={0}
+                                max={600}
+                                fallback={0}
+                                value={offsetS}
+                                onCommit={(offset_s) =>
+                                  upsertSignalPlan(selectedJunction.id, (prevPlan) => ({
+                                    ...ensureCustomPlan(controller, prevPlan),
+                                    offset_s,
+                                  }))
+                                }
+                                title="Cycle offset in seconds for green-wave coordination"
+                                className="ne-input ne-input-full ne-mono"
+                              />
+                            </label>
+                            {controller === 'actuated' && (
+                              <label className="ne-field">
+                                <span className="ne-field-label">Max Gap (s)</span>
+                                <NumericInput
+                                  min={0.5}
+                                  max={30}
+                                  step={0.5}
+                                  fallback={3}
+                                  value={maxGapS}
+                                  onCommit={(max_gap_s) =>
+                                    upsertSignalPlan(selectedJunction.id, (prevPlan) => ({
+                                      ...ensureCustomPlan(controller, prevPlan),
+                                      max_gap_s,
+                                    }))
+                                  }
+                                  title="SUMO actuated max-gap threshold before ending green"
+                                  className="ne-input ne-input-full ne-mono"
+                                />
+                              </label>
+                            )}
+                          </div>
+
+                          {/* Visual Cycle Timeline Bar */}
+                          {phases.length > 0 && totalCycleS > 0 && (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                              <div className="ne-section-head">
+                                <span className="ne-field-label">Cycle Timeline</span>
+                                <span
+                                  className="ne-mono"
+                                  style={{ fontSize: '10px', color: '#94a3b8' }}
+                                >
+                                  {Math.round(totalCycleS)}s total
+                                  {isAdaptive ? ' (nominal)' : ''}
+                                </span>
+                              </div>
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  height: '10px',
+                                  borderRadius: '5px',
+                                  overflow: 'hidden',
+                                  backgroundColor: '#0b1120',
+                                  border: '1px solid #1e293b',
+                                }}
+                              >
+                                {phases.map((p, idx) => (
+                                  <React.Fragment key={idx}>
+                                    <div
+                                      style={{
+                                        width: `${(p.green_s / totalCycleS) * 100}%`,
+                                        backgroundColor:
+                                          previewPhaseIdx === idx ? '#34d399' : '#10b981',
+                                      }}
+                                      title={`Phase ${idx + 1} Green: ${p.green_s}s`}
+                                    />
+                                    {amberS > 0 && (
+                                      <div
+                                        style={{
+                                          width: `${(amberS / totalCycleS) * 100}%`,
+                                          backgroundColor: '#f59e0b',
+                                        }}
+                                        title={`Amber: ${amberS}s`}
+                                      />
+                                    )}
+                                    {allRedS > 0 && (
+                                      <div
+                                        style={{
+                                          width: `${(allRedS / totalCycleS) * 100}%`,
+                                          backgroundColor: '#ef4444',
+                                        }}
+                                        title={`All-Red: ${allRedS}s`}
+                                      />
+                                    )}
+                                  </React.Fragment>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Free-Turn Toggles */}
+                          {incoming.length > 0 && (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                              <span className="ne-field-label">{freeTurnLabel}</span>
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
+                                {incoming.map((inc) => {
+                                  const active = freeTurns.includes(inc.road.id);
+                                  return (
+                                    <button
+                                      key={inc.road.id}
+                                      type="button"
+                                      onClick={() => {
+                                        const nextFree = active
+                                          ? freeTurns.filter((id) => id !== inc.road.id)
+                                          : [...freeTurns, inc.road.id];
+                                        upsertSignalPlan(selectedJunction.id, (prevPlan) => ({
+                                          ...ensureCustomPlan(controller, prevPlan),
+                                          free_turn_approaches: nextFree,
+                                        }));
+                                      }}
+                                      style={{
+                                        fontSize: '10px',
+                                        padding: '3px 7px',
+                                        borderRadius: '5px',
+                                        border: active
+                                          ? '1px solid #facc15'
+                                          : '1px solid #334155',
+                                        backgroundColor: active
+                                          ? 'rgba(250, 204, 21, 0.16)'
+                                          : '#0b1120',
+                                        color: active ? '#fde047' : '#94a3b8',
+                                        cursor: 'pointer',
+                                      }}
+                                      title={`Allow yield free turn from ${inc.label}`}
+                                    >
+                                      {inc.road.id} ({inc.otherJunctionId}→)
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Phase Cards */}
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                            <div className="ne-section-head">
+                              <span className="ne-field-label">
+                                Phases ({phases.length}) · hover to preview
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const fallbackRoad = incoming[0]?.road.id;
+                                  const newPhase: SignalPhaseDef = {
+                                    approaches: fallbackRoad ? [fallbackRoad] : [],
+                                    green_s: 25,
+                                    name: `Phase ${phases.length + 1}`,
+                                  };
+                                  upsertSignalPlan(selectedJunction.id, (prevPlan) => {
+                                    const base = ensureCustomPlan(controller, prevPlan);
+                                    return { ...base, phases: [...base.phases, newPhase] };
+                                  });
+                                }}
+                                className="ne-link-btn ne-link-sky"
+                              >
+                                <Plus size={12} />
+                                Add Phase
+                              </button>
+                            </div>
+
+                            {phases.map((phase, pIdx) => (
+                              <div
+                                key={pIdx}
+                                onMouseEnter={() => setPreviewPhaseIdx(pIdx)}
+                                onMouseLeave={() => setPreviewPhaseIdx(null)}
+                                style={{
+                                  padding: '8px',
+                                  borderRadius: '7px',
+                                  border:
+                                    previewPhaseIdx === pIdx
+                                      ? '1px solid #10b981'
+                                      : '1px solid #1e293b',
+                                  backgroundColor: '#0b1120',
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  gap: '6px',
+                                }}
+                              >
+                                <div className="ne-section-head">
+                                  <span
+                                    style={{
+                                      fontSize: '11px',
+                                      fontWeight: 600,
+                                      color: '#34d399',
+                                    }}
+                                  >
+                                    Phase #{pIdx + 1}
+                                  </span>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                                    <button
+                                      type="button"
+                                      disabled={pIdx === 0}
+                                      onClick={() => {
+                                        upsertSignalPlan(selectedJunction.id, (prevPlan) => {
+                                          const base = ensureCustomPlan(controller, prevPlan);
+                                          if (pIdx <= 0) return base;
+                                          const next = [...base.phases];
+                                          [next[pIdx - 1], next[pIdx]] = [
+                                            next[pIdx],
+                                            next[pIdx - 1],
+                                          ];
+                                          return { ...base, phases: next };
+                                        });
+                                      }}
+                                      className="ne-link-btn"
+                                      style={{ opacity: pIdx === 0 ? 0.3 : 1 }}
+                                      title="Move phase up"
+                                    >
+                                      <ChevronUp size={12} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={pIdx === phases.length - 1}
+                                      onClick={() => {
+                                        upsertSignalPlan(selectedJunction.id, (prevPlan) => {
+                                          const base = ensureCustomPlan(controller, prevPlan);
+                                          if (pIdx >= base.phases.length - 1) return base;
+                                          const next = [...base.phases];
+                                          [next[pIdx + 1], next[pIdx]] = [
+                                            next[pIdx],
+                                            next[pIdx + 1],
+                                          ];
+                                          return { ...base, phases: next };
+                                        });
+                                      }}
+                                      className="ne-link-btn"
+                                      style={{ opacity: pIdx === phases.length - 1 ? 0.3 : 1 }}
+                                      title="Move phase down"
+                                    >
+                                      <ChevronDown size={12} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setPreviewPhaseIdx(null);
+                                        upsertSignalPlan(selectedJunction.id, (prevPlan) => {
+                                          const base = ensureCustomPlan(controller, prevPlan);
+                                          return {
+                                            ...base,
+                                            phases: base.phases.filter((_, i) => i !== pIdx),
+                                          };
+                                        });
+                                      }}
+                                      className="ne-link-btn ne-link-rose"
+                                      title="Delete phase"
+                                    >
+                                      <Trash2 size={12} />
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <div className={isAdaptive ? 'ne-grid-2' : undefined}>
+                                  <label className="ne-field">
+                                    <span className="ne-field-label">Green (s)</span>
+                                    <NumericInput
+                                      min={1}
+                                      max={300}
+                                      fallback={25}
+                                      value={phase.green_s}
+                                      onCommit={(green_s) =>
+                                        upsertSignalPlan(selectedJunction.id, (prevPlan) => {
+                                          const base = ensureCustomPlan(controller, prevPlan);
+                                          return {
+                                            ...base,
+                                            phases: base.phases.map((ph, i) =>
+                                              i === pIdx ? { ...ph, green_s } : ph
+                                            ),
+                                          };
+                                        })
+                                      }
+                                      className="ne-input ne-input-full ne-mono"
+                                    />
+                                  </label>
+                                  {isAdaptive && (
+                                    <div className="ne-grid-2">
+                                      <label className="ne-field">
+                                        <span className="ne-field-label">Min (s)</span>
+                                        <NumericInput
+                                          min={1}
+                                          max={300}
+                                          fallback={Math.max(5, Math.round(phase.green_s * 0.4))}
+                                          value={
+                                            phase.min_s ??
+                                            Math.max(5, Math.round(phase.green_s * 0.4))
+                                          }
+                                          onCommit={(min_s) =>
+                                            upsertSignalPlan(selectedJunction.id, (prevPlan) => {
+                                              const base = ensureCustomPlan(controller, prevPlan);
+                                              return {
+                                                ...base,
+                                                phases: base.phases.map((ph, i) =>
+                                                  i === pIdx ? { ...ph, min_s } : ph
+                                                ),
+                                              };
+                                            })
+                                          }
+                                          className="ne-input ne-input-full ne-mono"
+                                        />
+                                      </label>
+                                      <label className="ne-field">
+                                        <span className="ne-field-label">Max (s)</span>
+                                        <NumericInput
+                                          min={1}
+                                          max={300}
+                                          fallback={Math.round(phase.green_s * 1.8)}
+                                          value={
+                                            phase.max_s ?? Math.round(phase.green_s * 1.8)
+                                          }
+                                          onCommit={(max_s) =>
+                                            upsertSignalPlan(selectedJunction.id, (prevPlan) => {
+                                              const base = ensureCustomPlan(controller, prevPlan);
+                                              return {
+                                                ...base,
+                                                phases: base.phases.map((ph, i) =>
+                                                  i === pIdx ? { ...ph, max_s } : ph
+                                                ),
+                                              };
+                                            })
+                                          }
+                                          className="ne-input ne-input-full ne-mono"
+                                        />
+                                      </label>
+                                    </div>
+                                  )}
+                                </div>
+
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                                  <span className="ne-field-label">Green Approaches</span>
+                                  {incoming.length === 0 ? (
+                                    <span style={{ fontSize: '10px', color: '#64748b' }}>
+                                      Connect roads to this junction first.
+                                    </span>
+                                  ) : (
+                                    incoming.map((inc) => {
+                                      const checked = phase.approaches.includes(inc.road.id);
+                                      return (
+                                        <label
+                                          key={inc.road.id}
+                                          style={{
+                                            display: 'flex',
+                                            alignItems: 'center',
+                                            gap: '6px',
+                                            fontSize: '11px',
+                                            color: checked ? '#6ee7b7' : '#94a3b8',
+                                            cursor: 'pointer',
+                                          }}
+                                        >
+                                          <input
+                                            type="checkbox"
+                                            checked={checked}
+                                            onChange={() => {
+                                              const nextApps = checked
+                                                ? phase.approaches.filter(
+                                                    (id) => id !== inc.road.id
+                                                  )
+                                                : [...phase.approaches, inc.road.id];
+                                              upsertSignalPlan(selectedJunction.id, (prevPlan) => {
+                                                const base = ensureCustomPlan(
+                                                  controller,
+                                                  prevPlan
+                                                );
+                                                return {
+                                                  ...base,
+                                                  phases: base.phases.map((ph, i) =>
+                                                    i === pIdx
+                                                      ? { ...ph, approaches: nextApps }
+                                                      : ph
+                                                  ),
+                                                };
+                                              });
+                                            }}
+                                          />
+                                          <span>{inc.label}</span>
+                                        </label>
+                                      );
+                                    })
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  );
+                })()}
               </>
             ) : selectedRoad ? (
               <>
@@ -1911,6 +2756,21 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                   {selectedRoad.from} → {selectedRoad.to} ·{' '}
                   {Math.round(polylineLength(getRoadPolyline(selectedRoad, junctionsById)))} m
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => splitRoadWithSignal(selectedRoad)}
+                  className="ne-btn"
+                  style={{
+                    justifyContent: 'center',
+                    borderColor: 'rgba(245, 158, 11, 0.45)',
+                    color: '#fbbf24',
+                  }}
+                  title="Split this road at its midpoint with a new Traffic Light junction"
+                >
+                  <Zap size={13} />
+                  Split Road with Traffic Signal
+                </button>
 
                 <label className="ne-field">
                   <span className="ne-field-label">Road Name</span>

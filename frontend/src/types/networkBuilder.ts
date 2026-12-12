@@ -58,17 +58,24 @@ export interface RoadDef {
   name?: string | null;
 }
 
+export type SignalControllerType = 'auto' | 'static' | 'actuated' | 'delay_based';
+
 export interface SignalPhaseDef {
   approaches: string[];
   green_s: number;
+  min_s?: number | null;
+  max_s?: number | null;
   name?: string | null;
 }
 
 export interface SignalPlanDef {
   junction: string;
+  controller?: SignalControllerType;
   amber_s: number;
   all_red_s: number;
   offset_s: number;
+  max_gap_s?: number;
+  free_turn_approaches?: string[];
   phases: SignalPhaseDef[];
 }
 

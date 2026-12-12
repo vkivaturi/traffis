@@ -36,7 +36,7 @@ from .schema import (
 
 logger = logging.getLogger("network_compiler")
 
-COMPILER_VERSION = "10"
+COMPILER_VERSION = "11"
 
 
 def write_text_safe(path: Path, content: str) -> None:
@@ -342,13 +342,18 @@ def _outgoing_edge_id(road: RoadDef, junction_id: str, layout: _RoadLayout) -> O
 
 
 def _write_nod_xml(project: NetworkProject, layout: _RoadLayout, path: Path) -> None:
+    plans_by_junc = {s.junction: s for s in project.signals}
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<nodes xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
         'xsi:noNamespaceSchemaLocation="http://sumo.dlr.de/xsd/nodes_file.xsd">',
     ]
     for j in project.junctions:
-        extra = ' tlType="static"' if j.type == "traffic_light" else ""
+        extra = ""
+        if j.type == "traffic_light":
+            plan = plans_by_junc.get(j.id)
+            tl_type = plan.controller if (plan and plan.controller in ("static", "actuated", "delay_based")) else "static"
+            extra = f' tlType="{tl_type}"'
         lines.append(
             f'    <node id={quoteattr(j.id)} x="{j.x:g}" y="{j.y:g}" type={quoteattr(j.type)}{extra}/>'
         )
@@ -485,11 +490,13 @@ def _parse_compiled_net(net_path: Path) -> Tuple[
     Dict[str, float],
     Dict[str, Dict[int, str]],
     Dict[str, Dict[int, str]],
+    Dict[str, Dict[int, str]],
 ]:
     """Parse compiled `.net.xml` for:
     - adjacency: edge_id -> set of reachable next edge_ids (excluding internal edges)
     - lane_lengths: lane_id -> compiled length in metres
     - tl_links: tl_id -> {linkIndex: from_edge_id}
+    - tl_link_dirs: tl_id -> {linkIndex: SUMO turn dir ('l','r','s','t',...)}
     - junction_responses: junction_id -> {request_index: response bitstring}
     """
     root = ET.parse(net_path).getroot()
@@ -497,6 +504,7 @@ def _parse_compiled_net(net_path: Path) -> Tuple[
     adjacency: Dict[str, Set[str]] = defaultdict(set)
     lane_lengths: Dict[str, float] = {}
     tl_links: Dict[str, Dict[int, str]] = defaultdict(dict)
+    tl_link_dirs: Dict[str, Dict[int, str]] = defaultdict(dict)
     junction_responses: Dict[str, Dict[int, str]] = defaultdict(dict)
 
     for edge in root.findall("edge"):
@@ -515,7 +523,9 @@ def _parse_compiled_net(net_path: Path) -> Tuple[
         tl = conn.get("tl")
         link_idx = conn.get("linkIndex")
         if tl and link_idx is not None:
-            tl_links[tl][int(link_idx)] = frm
+            idx_int = int(link_idx)
+            tl_links[tl][idx_int] = frm
+            tl_link_dirs[tl][idx_int] = (conn.get("dir") or "").lower()
 
     for junc in root.findall("junction"):
         jid = junc.get("id")
@@ -527,7 +537,7 @@ def _parse_compiled_net(net_path: Path) -> Tuple[
             if idx is not None:
                 junction_responses[jid][int(idx)] = resp
 
-    return adjacency, lane_lengths, tl_links, junction_responses
+    return adjacency, lane_lengths, tl_links, tl_link_dirs, junction_responses
 
 
 def _bfs_shortest_path(adjacency: Dict[str, Set[str]], start_edge: str, end_edge: str) -> Optional[List[str]]:
@@ -592,12 +602,13 @@ def _build_phase_state_string(
     link_to_edge: Dict[int, str],
     responses: Dict[int, str],
     green_edges: Set[str],
+    free_turn_indices: Set[int],
 ) -> str:
     green_indices = {idx for idx, edge in link_to_edge.items() if edge in green_edges}
     chars: List[str] = []
     for i in range(num_links):
         if i not in green_indices:
-            chars.append("r")
+            chars.append("g" if i in free_turn_indices else "r")
             continue
         resp = responses.get(i, "")
         must_yield = False
@@ -618,6 +629,7 @@ def _write_tll_xml(
     project: NetworkProject,
     layout: _RoadLayout,
     tl_links: Dict[str, Dict[int, str]],
+    tl_link_dirs: Dict[str, Dict[int, str]],
     junction_responses: Dict[str, Dict[int, str]],
     path: Path,
 ) -> Optional[Path]:
@@ -625,6 +637,7 @@ def _write_tll_xml(
         return None
 
     roads_by_id = {r.id: r for r in project.roads}
+    free_dir = "l" if project.settings.drive_side == "left" else "r"
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<additional xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
@@ -633,17 +646,37 @@ def _write_tll_xml(
 
     wrote_any = False
     for plan in project.signals:
+        if plan.controller == "auto" or not plan.phases:
+            continue
         link_map = tl_links.get(plan.junction)
         if not link_map:
             continue
+        dir_map = tl_link_dirs.get(plan.junction, {})
         num_links = max(link_map.keys()) + 1
         responses = junction_responses.get(plan.junction, {})
         wrote_any = True
 
+        free_turn_edges: Set[str] = set()
+        for rid in plan.free_turn_approaches:
+            r = roads_by_id.get(rid)
+            if r:
+                inc = _incoming_edge_id(r, plan.junction, layout)
+                if inc:
+                    free_turn_edges.add(inc)
+        free_turn_indices: Set[int] = {
+            idx
+            for idx, edge in link_map.items()
+            if edge in free_turn_edges and dir_map.get(idx, "") == free_dir
+        }
+
+        tl_type = plan.controller if plan.controller in ("static", "actuated", "delay_based") else "static"
         lines.append(
-            f'    <tlLogic id={quoteattr(plan.junction)} type="static" '
+            f'    <tlLogic id={quoteattr(plan.junction)} type="{tl_type}" '
             f'programID="traffis" offset="{plan.offset_s:g}">'
         )
+        if tl_type == "actuated":
+            lines.append(f'        <param key="max-gap" value="{plan.max_gap_s:g}"/>')
+
         for phase in plan.phases:
             green_edges: Set[str] = set()
             for rid in phase.approaches:
@@ -653,15 +686,30 @@ def _write_tll_xml(
                     if inc:
                         green_edges.add(inc)
 
-            green_state = _build_phase_state_string(num_links, link_map, responses, green_edges)
-            lines.append(f'        <phase duration="{phase.green_s:g}" state="{green_state}"/>')
+            green_state = _build_phase_state_string(
+                num_links, link_map, responses, green_edges, free_turn_indices
+            )
+            dur_attrs = f'duration="{phase.green_s:g}"'
+            if tl_type in ("actuated", "delay_based"):
+                min_dur = phase.min_s if phase.min_s is not None else max(5.0, round(phase.green_s * 0.4, 1))
+                max_dur = phase.max_s if phase.max_s is not None else max(min_dur, round(phase.green_s * 1.8, 1))
+                dur_attrs += f' minDur="{min_dur:g}" maxDur="{max_dur:g}"'
+            lines.append(f'        <phase {dur_attrs} state="{green_state}"/>')
 
             if plan.amber_s > 0:
-                amber_state = "".join("y" if c in ("G", "g") else "r" for c in green_state)
-                lines.append(f'        <phase duration="{plan.amber_s:g}" state="{amber_state}"/>')
+                amber_chars = []
+                for idx, c in enumerate(green_state):
+                    if idx in free_turn_indices:
+                        amber_chars.append("g")
+                    elif c in ("G", "g"):
+                        amber_chars.append("y")
+                    else:
+                        amber_chars.append("r")
+                lines.append(f'        <phase duration="{plan.amber_s:g}" state="{"".join(amber_chars)}"/>')
 
             if plan.all_red_s > 0:
-                lines.append(f'        <phase duration="{plan.all_red_s:g}" state="{"r" * num_links}"/>')
+                all_red_chars = ["g" if idx in free_turn_indices else "r" for idx in range(num_links)]
+                lines.append(f'        <phase duration="{plan.all_red_s:g}" state="{"".join(all_red_chars)}"/>')
 
         lines.append("    </tlLogic>")
 
@@ -860,14 +908,14 @@ def compile_network(project: NetworkProject, build_dir: Path, force: bool = Fals
 
     warnings = _run_netconvert(netccfg_file)
 
-    adjacency, lane_lengths, tl_links, junction_responses = _parse_compiled_net(net_file)
+    adjacency, lane_lengths, tl_links, tl_link_dirs, junction_responses = _parse_compiled_net(net_file)
 
     flow_routes, reach_issues = _resolve_flow_routes(project, layout, adjacency)
     if reach_issues:
         summary = "; ".join(i.message for i in reach_issues[:5])
         raise CompileError(f"Route reachability check failed: {summary}", issues=reach_issues)
 
-    written_tll = _write_tll_xml(project, layout, tl_links, junction_responses, tll_file)
+    written_tll = _write_tll_xml(project, layout, tl_links, tl_link_dirs, junction_responses, tll_file)
     if written_tll is None and tll_file.exists():
         tll_file.unlink(missing_ok=True)
 
