@@ -8,10 +8,11 @@ import math
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import traci
 
+from ..config import settings
 from ..scenarios.base import BaseScenario
 from ..scenarios.net_geometry import NetGeometry, load_net_geometry
 from ..scenarios.settings_loader import ScenarioSettings
@@ -43,6 +44,22 @@ from .schema import (
 logger = logging.getLogger("user_network_scenario")
 
 QUEUE_ZONE_M = 80.0
+
+# Proactive deadlock-resolution thresholds in simulated seconds (step-rate independent).
+STUCK_TIER1_S = 2.5   # override junction hesitation / squeeze around blockage
+STUCK_TIER2_S = 6.0   # strong forward nudge + assertive lane/sublane shift
+STUCK_TIER3_S = 14.0  # clear truly gridlocked vehicle
+STUCK_TIER1_TICKS = max(1, round(STUCK_TIER1_S / settings.STEP_LENGTH))
+STUCK_TIER2_TICKS = max(STUCK_TIER1_TICKS + 1, round(STUCK_TIER2_S / settings.STEP_LENGTH))
+STUCK_TIER3_TICKS = max(STUCK_TIER2_TICKS + 1, round(STUCK_TIER3_S / settings.STEP_LENGTH))
+
+# SUMO speedMode bitmasks:
+# 31 = default (safe speed + accel + decel + RoW + red light)
+# 55 = disregard approaching & internal intersection RoW, still obey red lights & safe speed
+# 16 = obey red lights only (strong deadlock nudge)
+SPEED_MODE_DEFAULT = 31
+SPEED_MODE_IGNORE_ROW = 55
+SPEED_MODE_NUDGE = 16
 
 
 def _state_from_chars(chars: List[str]) -> str:
@@ -191,7 +208,7 @@ class UserNetworkScenario(BaseScenario):
         self.ensure_compiled(force=False)
 
     def extra_sumo_args(self) -> List[str]:
-        if self.project.settings.driving_style == "chaotic":
+        if self.project.settings.driving_style in ("normal", "aggressive", "chaotic"):
             return ["--lateral-resolution", "0.8"]
         return []
 
@@ -409,6 +426,8 @@ class UserNetworkScenario(BaseScenario):
         self.route_length_m: Dict[str, float] = {}
         self.uturn_count = 0
         self.teleports = 0
+        self.stopped_ticks: Dict[str, int] = {}
+        self.nudged_ids: Set[str] = set()
 
     def reset_state(self) -> None:
         self._reset_metrics()
@@ -459,6 +478,92 @@ class UserNetworkScenario(BaseScenario):
                 self.delay_n[orig] += 1
 
         self.teleports += traci.simulation.getStartingTeleportNumber()
+        self._resolve_deadlocks()
+
+    def _is_waiting_at_red_light(self, vid: str) -> bool:
+        try:
+            next_tls = traci.vehicle.getNextTLS(vid)
+            if next_tls:
+                _, _, dist, state = next_tls[0]
+                if dist < 15.0 and state.lower() in ("r", "y"):
+                    return True
+        except traci.TraCIException:
+            pass
+        return False
+
+    def _try_shift_lane(self, vid: str) -> None:
+        """Encourage a stuck vehicle to shift laterally / change lanes around a blockage."""
+        try:
+            road_id = traci.vehicle.getRoadID(vid)
+            if not road_id or road_id.startswith(":"):
+                return
+            num_lanes = traci.edge.getLaneNumber(road_id)
+            if num_lanes <= 1:
+                return
+            lane_idx = traci.vehicle.getLaneIndex(vid)
+            delta = 1 if lane_idx + 1 < num_lanes else -1
+            traci.vehicle.setLaneChangeMode(vid, 1365)
+            traci.vehicle.changeLaneRelative(vid, delta, 3.0)
+        except traci.TraCIException:
+            pass
+
+    def _resolve_deadlocks(self) -> None:
+        """Proactively unstick vehicles that freeze at junctions, U-turns, or merges."""
+        active_vids = set(traci.vehicle.getIDList())
+        for vid in list(self.stopped_ticks.keys()):
+            if vid not in active_vids:
+                self.stopped_ticks.pop(vid, None)
+                self.nudged_ids.discard(vid)
+
+        for vid in active_vids:
+            if vid.startswith("obs_"):
+                continue
+            try:
+                spd = traci.vehicle.getSpeed(vid)
+                if spd < 0.25:
+                    if self._is_waiting_at_red_light(vid):
+                        self.stopped_ticks[vid] = 0
+                        continue
+
+                    ticks = self.stopped_ticks.get(vid, 0) + 1
+                    self.stopped_ticks[vid] = ticks
+
+                    if STUCK_TIER1_TICKS <= ticks < STUCK_TIER2_TICKS:
+                        leader = traci.vehicle.getLeader(vid, 12.0)
+                        traci.vehicle.setImpatience(vid, 1.0)
+                        if leader is None or leader[1] > 3.5:
+                            # Space ahead: override junction / U-turn right-of-way hesitation
+                            traci.vehicle.setSpeedMode(vid, SPEED_MODE_IGNORE_ROW)
+                            traci.vehicle.setSpeed(vid, 5.0)
+                            self.nudged_ids.add(vid)
+                        else:
+                            # Blocked ahead (obstacle or stalled car): push into adjacent lane / sublane
+                            self._try_shift_lane(vid)
+
+                    elif STUCK_TIER2_TICKS <= ticks < STUCK_TIER3_TICKS:
+                        leader = traci.vehicle.getLeader(vid, 10.0)
+                        traci.vehicle.setImpatience(vid, 1.0)
+                        self._try_shift_lane(vid)
+                        if leader is None or leader[1] > 2.0:
+                            traci.vehicle.setSpeedMode(vid, SPEED_MODE_NUDGE)
+                            traci.vehicle.setSpeed(vid, 7.0)
+                            self.nudged_ids.add(vid)
+
+                    elif ticks >= STUCK_TIER3_TICKS:
+                        self.stopped_ticks.pop(vid, None)
+                        self.nudged_ids.discard(vid)
+                        traci.vehicle.remove(vid, reason=traci.constants.REMOVE_TELEPORT)
+                        self.teleports += 1
+                else:
+                    if vid in self.stopped_ticks:
+                        del self.stopped_ticks[vid]
+                    if vid in self.nudged_ids:
+                        traci.vehicle.setSpeed(vid, -1)
+                        traci.vehicle.setSpeedMode(vid, SPEED_MODE_DEFAULT)
+                        self.nudged_ids.discard(vid)
+            except traci.TraCIException:
+                self.stopped_ticks.pop(vid, None)
+                self.nudged_ids.discard(vid)
 
     def _queue_length(self, edge_id: str) -> int:
         halting = 0

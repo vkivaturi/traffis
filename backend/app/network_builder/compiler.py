@@ -36,7 +36,7 @@ from .schema import (
 
 logger = logging.getLogger("network_compiler")
 
-COMPILER_VERSION = "9"
+COMPILER_VERSION = "10"
 
 
 def write_text_safe(path: Path, content: str) -> None:
@@ -793,7 +793,8 @@ def _write_sumocfg(net_name: str, rou_name: str, tll_name: Optional[str], path: 
     </time>
     <processing>
         <collision.action value="none"/>
-        <time-to-teleport value="300"/>
+        <time-to-impatience value="5"/>
+        <time-to-teleport value="30"/>
     </processing>
     <report>
         <no-step-log value="true"/>
