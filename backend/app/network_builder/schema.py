@@ -78,6 +78,17 @@ BUILTIN_VTYPES: Dict[str, Dict[str, str]] = {
         "decel": "4.0",
         "minGap": "1.5",
     },
+    "bus": {
+        "vClass": "bus",
+        "guiShape": "bus",
+        "color": "#10b981",
+        "length": "12.0",
+        "width": "2.5",
+        "maxSpeed": "22.22",
+        "accel": "1.2",
+        "decel": "3.5",
+        "minGap": "2.5",
+    },
 }
 
 
@@ -191,6 +202,10 @@ class NetworkSettings(BaseModel):
     default_speed_kmh: float = Field(default=50.0, ge=5.0, le=150.0)
     lane_width_m: float = Field(default=3.2, ge=2.0, le=5.0)
     driving_style: DrivingStyle = "normal"
+    bus_stop_prob_pct: float = Field(default=100.0, ge=0.0, le=100.0)
+    auto_stop_prob_pct: float = Field(default=10.0, ge=0.0, le=100.0)
+    bus_stop_duration_s: float = Field(default=15.0, ge=1.0, le=120.0)
+    auto_stop_duration_s: float = Field(default=8.0, ge=1.0, le=120.0)
 
 
 class JunctionDef(BaseModel):
@@ -236,6 +251,20 @@ class RoadDef(BaseModel):
     median_width_m: float = Field(default=0.0, ge=0.0, le=20.0)
     points: List[List[float]] = Field(default_factory=list)
     uturns: List[UTurnDef] = Field(default_factory=list)
+    bus_only_lanes_forward: List[int] = Field(default_factory=list)
+    bus_only_lanes_backward: List[int] = Field(default_factory=list)
+    name: Optional[str] = None
+
+
+class TransitStopDef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    road: str
+    direction: Literal["forward", "backward"] = "forward"
+    lane: int = Field(default=0, ge=0, le=7)
+    position_m: float = Field(default=50.0, ge=0.0)
+    length_m: float = Field(default=14.0, ge=4.0, le=60.0)
     name: Optional[str] = None
 
 
@@ -308,6 +337,7 @@ class NetworkProject(BaseModel):
     signals: List[SignalPlanDef] = Field(default_factory=list)
     demand: DemandDef = Field(default_factory=DemandDef)
     obstacles: List[ObstacleDef] = Field(default_factory=list)
+    stops: List[TransitStopDef] = Field(default_factory=list)
     landmarks: List[LandmarkDef] = Field(default_factory=list)
 
 
@@ -777,5 +807,54 @@ def validate_network(project: NetworkProject) -> List[ValidationIssue]:
                         "obstacle",
                         obs.id,
                     )
+
+    # 7. Bus-only lanes on roads
+    for r in project.roads:
+        for lidx in r.bus_only_lanes_forward:
+            if lidx < 0 or lidx >= r.lanes:
+                add_err(
+                    "invalid_bus_lane",
+                    f"Bus-only forward lane {lidx} on road '{r.id}' is out of range (0..{r.lanes - 1}).",
+                    "road",
+                    r.id,
+                )
+        for lidx in r.bus_only_lanes_backward:
+            if r.lanes_back == 0 or lidx < 0 or lidx >= r.lanes_back:
+                add_err(
+                    "invalid_bus_lane",
+                    f"Bus-only backward lane {lidx} on road '{r.id}' is out of range.",
+                    "road",
+                    r.id,
+                )
+
+    # 8. Transit stops (Bus / Auto-Rickshaw)
+    seen_stops = set()
+    for st in project.stops:
+        if not ID_PATTERN.match(st.id):
+            add_err("invalid_id", f"Stop id '{st.id}' must match [A-Za-z][A-Za-z0-9_]*.", "stop", st.id)
+        if st.id in seen_stops:
+            add_err("duplicate_id", f"Duplicate stop id '{st.id}'.", "stop", st.id)
+        seen_stops.add(st.id)
+
+        road = roads_by_id.get(st.road)
+        if road is None:
+            add_err("unknown_road", f"Stop '{st.id}' references unknown road '{st.road}'.", "stop", st.id)
+            continue
+        num_lanes = road.lanes if st.direction == "forward" else road.lanes_back
+        if num_lanes == 0:
+            add_err(
+                "invalid_direction",
+                f"Stop '{st.id}' targets '{st.direction}' direction on one-way road '{st.road}'.",
+                "stop",
+                st.id,
+            )
+            continue
+        if st.lane >= num_lanes:
+            add_err(
+                "invalid_lane",
+                f"Stop '{st.id}' targets lane {st.lane} on road '{st.road}' ({st.direction}), which only has {num_lanes} lane(s).",
+                "stop",
+                st.id,
+            )
 
     return issues

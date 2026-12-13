@@ -35,6 +35,10 @@ export interface NetworkSettings {
   default_speed_kmh: number;
   lane_width_m: number;
   driving_style?: DrivingStyle;
+  bus_stop_prob_pct?: number;
+  auto_stop_prob_pct?: number;
+  bus_stop_duration_s?: number;
+  auto_stop_duration_s?: number;
 }
 
 export interface JunctionDef {
@@ -55,6 +59,18 @@ export interface RoadDef {
   median_width_m?: number;
   points: BendPoint[];
   uturns?: UTurnDef[];
+  bus_only_lanes_forward?: number[];
+  bus_only_lanes_backward?: number[];
+  name?: string | null;
+}
+
+export interface TransitStopDef {
+  id: string;
+  road: string;
+  direction: RoadDirection;
+  lane: number;
+  position_m: number;
+  length_m: number;
   name?: string | null;
 }
 
@@ -114,6 +130,7 @@ export interface NetworkProject {
   signals: SignalPlanDef[];
   demand: DemandDef;
   obstacles: ObstacleDef[];
+  stops?: TransitStopDef[];
   landmarks?: LandmarkDef[];
 }
 

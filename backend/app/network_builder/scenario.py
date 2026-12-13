@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import random
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from pathlib import Path
@@ -33,6 +34,7 @@ from ..schemas import (
     SpawnOriginInfo,
     SpawnRequest,
     TrafficLightState,
+    TransitStopMarker,
 )
 from .compiler import CompileResult, compile_network
 from .schema import (
@@ -68,6 +70,26 @@ def _state_from_chars(chars: List[str]) -> str:
     if any(c in ("y", "Y") for c in chars):
         return "yellow"
     return "red"
+
+
+def _sample_polyline_with_heading(pts: List[List[float]], target_dist: float) -> Tuple[float, float, float]:
+    if not pts:
+        return 0.0, 0.0, 0.0
+    if len(pts) == 1:
+        return pts[0][0], pts[0][1], 0.0
+    cum = 0.0
+    for i in range(len(pts) - 1):
+        x1, y1 = pts[i][0], pts[i][1]
+        x2, y2 = pts[i + 1][0], pts[i + 1][1]
+        seg = math.hypot(x2 - x1, y2 - y1)
+        if cum + seg >= target_dist or i == len(pts) - 2:
+            t = max(0.0, min(1.0, (target_dist - cum) / seg)) if seg > 1e-6 else 0.0
+            hdg = math.atan2(y2 - y1, x2 - x1) if seg > 1e-6 else 0.0
+            return x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, hdg
+        cum += seg
+    x1, y1 = pts[-2][0], pts[-2][1]
+    x2, y2 = pts[-1][0], pts[-1][1]
+    return x2, y2, math.atan2(y2 - y1, x2 - x1)
 
 
 class UserNetworkScenario(BaseScenario):
@@ -309,6 +331,30 @@ class UserNetworkScenario(BaseScenario):
             for lm in self.project.landmarks
         ]
 
+        lanes_by_id = {ln.id: ln for ln in geo.lanes}
+        bus_stops: List[TransitStopMarker] = []
+        if self._compile_result and self._compile_result.stop_meta:
+            for sid, sm in self._compile_result.stop_meta.items():
+                ln = lanes_by_id.get(sm.get("lane", ""))
+                if not ln or len(ln.shape) < 2:
+                    continue
+                s_pos = float(sm.get("start_pos", 0.0))
+                e_pos = float(sm.get("end_pos", s_pos + 14.0))
+                mid = (s_pos + e_pos) / 2.0
+                sx, sy, shdg = _sample_polyline_with_heading(ln.shape, mid)
+                bus_stops.append(
+                    TransitStopMarker(
+                        id=sid,
+                        name=str(sm.get("name") or sid),
+                        lane_id=ln.id,
+                        x=round(sx, 2),
+                        y=round(sy, 2),
+                        heading=round(shdg, 4),
+                        length_m=round(max(4.0, e_pos - s_pos), 1),
+                        bus_only=bool(sm.get("bus_only", False)),
+                    )
+                )
+
         self._network_info = NetworkInfo(
             scenario=self.get_metadata(),
             road_length=round(geo.total_edge_length, 1),
@@ -326,6 +372,7 @@ class UserNetworkScenario(BaseScenario):
                 labels=labels,
                 callouts=callouts,
                 landmarks=landmarks,
+                bus_stops=bus_stops,
                 title=self.project.title or None,
                 signal_heads=self._signal_heads,
                 bounds=self.bounds,
@@ -428,6 +475,13 @@ class UserNetworkScenario(BaseScenario):
         self.teleports = 0
         self.stopped_ticks: Dict[str, int] = {}
         self.nudged_ids: Set[str] = set()
+        self._rng = random.Random(42)
+        self._stops_by_edge: Dict[str, List[Tuple[str, bool]]] = defaultdict(list)
+        if self._compile_result and self._compile_result.stop_meta:
+            for sid, sm in self._compile_result.stop_meta.items():
+                eid = sm.get("edge")
+                if eid:
+                    self._stops_by_edge[str(eid)].append((sid, bool(sm.get("bus_only", False))))
 
     def reset_state(self) -> None:
         self._reset_metrics()
@@ -452,6 +506,35 @@ class UserNetworkScenario(BaseScenario):
         fid = veh_id.split(".", 1)[0]
         return fid if fid in self._flow_map else None
 
+    def _assign_transit_stops(self, vid: str) -> None:
+        """Schedule native SUMO <busStop> dwells for departing buses and auto-rickshaws."""
+        if not self._stops_by_edge or vid.startswith("obs_"):
+            return
+        try:
+            vtype = traci.vehicle.getTypeID(vid)
+            if vtype == "bus":
+                prob = self.project.settings.bus_stop_prob_pct
+                dur = self.project.settings.bus_stop_duration_s
+            elif vtype == "auto_rickshaw":
+                prob = self.project.settings.auto_stop_prob_pct
+                dur = self.project.settings.auto_stop_duration_s
+            else:
+                return
+            if prob <= 0.0:
+                return
+            route_edges = traci.vehicle.getRoute(vid)
+            for eid in route_edges:
+                for sid, is_bus_only in self._stops_by_edge.get(eid, ()):
+                    if is_bus_only and vtype != "bus":
+                        continue
+                    if self._rng.random() * 100.0 < prob:
+                        try:
+                            traci.vehicle.setBusStop(vid, sid, duration=dur)
+                        except traci.TraCIException:
+                            pass
+        except traci.TraCIException:
+            pass
+
     def on_step(self) -> None:
         now = traci.simulation.getTime()
         for vid in traci.simulation.getDepartedIDList():
@@ -460,6 +543,7 @@ class UserNetworkScenario(BaseScenario):
                 orig, _ = self._flow_map[fid]
                 self.inflow[orig] += 1
                 self.depart_time[vid] = now
+            self._assign_transit_stops(vid)
 
         for vid in traci.simulation.getArrivedIDList():
             fid = self._flow_id_of(vid)
@@ -521,7 +605,7 @@ class UserNetworkScenario(BaseScenario):
             try:
                 spd = traci.vehicle.getSpeed(vid)
                 if spd < 0.25:
-                    if self._is_waiting_at_red_light(vid):
+                    if traci.vehicle.isStopped(vid) or self._is_waiting_at_red_light(vid):
                         self.stopped_ticks[vid] = 0
                         continue
 

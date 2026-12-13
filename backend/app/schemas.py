@@ -136,6 +136,7 @@ class LaneShape(BaseModel):
     width: float
     speed_limit_kmh: float
     shape: List[List[float]]  # polyline [[x, y], ...] in world metres
+    bus_only: bool = False
 
 class JunctionShape(BaseModel):
     id: str
@@ -186,6 +187,17 @@ class SignalHead(BaseModel):
     heading: float    # travel direction in radians (math convention, world Y up)
     width: float      # lane width (m)
 
+class TransitStopMarker(BaseModel):
+    """Bus / auto-rickshaw stop bay rendered along a lane."""
+    id: str
+    name: str = ""
+    lane_id: str = ""
+    x: float
+    y: float
+    heading: float = 0.0
+    length_m: float = 14.0
+    bus_only: bool = False
+
 class NetworkGeometry(BaseModel):
     """Arbitrary polyline geometry (curved roads) read from the compiled .net.xml."""
     lanes: List[LaneShape]
@@ -195,6 +207,7 @@ class NetworkGeometry(BaseModel):
     labels: List[ArmLabel] = []
     callouts: List[MapCallout] = []
     landmarks: List[LandmarkBox] = []
+    bus_stops: List[TransitStopMarker] = []
     title: Optional[str] = None
     roundabout: Optional[RoundaboutInfo] = None
     yield_lanes: List[str] = []  # lanes whose downstream end gives way (ring entries, slip merge, U-turn)

@@ -49,6 +49,7 @@ def load_net_geometry(net_path: Path) -> NetGeometry:
         internal = edge.get("function") == "internal"
         eid = edge.get("id")
         for lane in edge.findall("lane"):
+            allow_attr = (lane.get("allow") or "").strip()
             (connectors if internal else lanes).append(LaneShape(
                 id=lane.get("id"),
                 edge=eid,
@@ -56,6 +57,7 @@ def load_net_geometry(net_path: Path) -> NetGeometry:
                 width=float(lane.get("width", 3.2)),
                 speed_limit_kmh=round(float(lane.get("speed", 13.89)) * 3.6, 1),
                 shape=_parse_shape(lane.get("shape", "")),
+                bus_only=(allow_attr == "bus"),
             ))
             if not internal and lane.get("index") == "0":
                 edge_lengths[eid] = float(lane.get("length", 0.0))

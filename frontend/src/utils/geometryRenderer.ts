@@ -156,9 +156,43 @@ export const renderGeometryNetwork = (
     ctx.stroke();
   }
   for (const ln of [...geo.lanes, ...(geo.connectors ?? [])]) {
+    ctx.strokeStyle = ln.bus_only ? '#7f1d1d' : ASPHALT;
     ctx.lineWidth = (ln.width + 0.1) * zoom;
     tracePath(ctx, ln.shape, sx, sy);
     ctx.stroke();
+  }
+  // Highlight BRTS bus-only lanes with subtle dashed amber centerline/accent
+  const busOnlyLanes = geo.lanes.filter((ln) => ln.bus_only);
+  if (busOnlyLanes.length > 0) {
+    ctx.save();
+    for (const ln of busOnlyLanes) {
+      if (ln.shape.length < 2) continue;
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.55)';
+      ctx.lineWidth = Math.max(1, 0.18 * zoom);
+      ctx.setLineDash([2.5 * zoom, 2.5 * zoom]);
+      tracePath(ctx, ln.shape, sx, sy);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      if (zoom >= 1.2) {
+        const midIdx = Math.floor(ln.shape.length / 2);
+        const p1 = ln.shape[Math.max(0, midIdx - 1)];
+        const p2 = ln.shape[Math.min(ln.shape.length - 1, midIdx)];
+        const mx = (p1[0] + p2[0]) / 2;
+        const my = (p1[1] + p2[1]) / 2;
+        const ang = Math.atan2(-(p2[1] - p1[1]), p2[0] - p1[0]);
+        ctx.save();
+        ctx.translate(sx(mx), sy(my));
+        ctx.rotate(ang);
+        ctx.font = `800 ${Math.max(7, Math.min(13, 1.8 * zoom))}px Inter, system-ui, sans-serif`;
+        ctx.fillStyle = 'rgba(254, 240, 138, 0.85)';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('BUS ONLY', 0, 0);
+        ctx.restore();
+      }
+    }
+    ctx.restore();
   }
 
   // 3. Roundabout central island (green) with kerb
@@ -422,6 +456,50 @@ export const renderGeometryNetwork = (
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(badgeText, bx, by + 1);
+      }
+    }
+  }
+
+  // 7b. Transit Stop Bays (Bus / Auto-Rickshaw stops)
+  if (geo.bus_stops && geo.bus_stops.length > 0) {
+    for (const st of geo.bus_stops) {
+      const cx = sx(st.x);
+      const cy = sy(st.y);
+      const lenPx = Math.max(12, st.length_m * zoom);
+      const widPx = Math.max(5, 2.8 * zoom);
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(-st.heading);
+      ctx.fillStyle = st.bus_only ? 'rgba(16, 185, 129, 0.28)' : 'rgba(250, 204, 21, 0.24)';
+      ctx.strokeStyle = st.bus_only ? '#10b981' : '#facc15';
+      ctx.lineWidth = Math.max(1.2, 0.22 * zoom);
+      ctx.setLineDash([3, 2]);
+      ctx.beginPath();
+      ctx.roundRect(-lenPx / 2, -widPx / 2, lenPx, widPx, 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+
+      if (zoom >= 1.0) {
+        const label = st.name || 'STOP';
+        ctx.save();
+        ctx.font = `700 ${Math.max(8, Math.min(11, 2.0 * zoom))}px Inter, system-ui, sans-serif`;
+        const tw = ctx.measureText(label).width + 10;
+        const th = 14;
+        const ly = cy - widPx / 2 - 11;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+        ctx.strokeStyle = st.bus_only ? '#10b981' : '#facc15';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(cx - tw / 2, ly - th / 2, tw, th, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = st.bus_only ? '#6ee7b7' : '#fde047';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, cx, ly);
+        ctx.restore();
       }
     }
   }

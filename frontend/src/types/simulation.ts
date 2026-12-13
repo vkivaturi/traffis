@@ -171,6 +171,7 @@ export interface LaneShape {
   width: number;
   speed_limit_kmh: number;
   shape: Point[];      // polyline in world metres, in driving direction
+  bus_only?: boolean;
 }
 
 export interface JunctionShape {
@@ -227,6 +228,17 @@ export interface SignalHead {
   width: number;
 }
 
+export interface TransitStopMarker {
+  id: string;
+  name: string;
+  lane_id: string;
+  x: number;
+  y: number;
+  heading: number;
+  length_m: number;
+  bus_only?: boolean;
+}
+
 export interface NetworkGeometry {
   lanes: LaneShape[];
   connectors?: LaneShape[]; // internal junction lanes (turn paths), asphalt only
@@ -235,6 +247,7 @@ export interface NetworkGeometry {
   labels: ArmLabel[];
   callouts?: MapCallout[];
   landmarks?: LandmarkBox[];
+  bus_stops?: TransitStopMarker[];
   title?: string | null;
   roundabout?: RoundaboutInfo | null;
   yield_lanes: string[];

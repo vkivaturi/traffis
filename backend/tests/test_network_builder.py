@@ -423,6 +423,79 @@ class TestHeadlessSumoSmoke(unittest.TestCase):
                 else:
                     self.assertIsNone(res.tll_file)
 
+    def test_brts_bus_only_lane_and_transit_stops_in_sumo(self):
+        data = _minimal_valid_dict()
+        data["id"] = "brts_corridor"
+        data["settings"] = {
+            "drive_side": "left",
+            "default_speed_kmh": 50,
+            "lane_width_m": 3.2,
+            "bus_stop_prob_pct": 100.0,
+            "auto_stop_prob_pct": 100.0,
+            "bus_stop_duration_s": 6.0,
+            "auto_stop_duration_s": 4.0,
+        }
+        data["roads"][0]["lanes"] = 3
+        data["roads"][0]["bus_only_lanes_forward"] = [2]
+        data["demand"]["vehicle_mix"] = {"bus": 0.5, "auto_rickshaw": 0.5}
+        data["demand"]["flows"] = [
+            {"id": "A_to_B", "from": "A", "to": "B", "vehs_per_hour": 600},
+        ]
+        data["stops"] = [
+            {"id": "stop_kerb", "road": "A_B", "direction": "forward", "lane": 0, "position_m": 90, "length_m": 14, "name": "Kerb Stop"},
+            {"id": "stop_brts", "road": "A_B", "direction": "forward", "lane": 2, "position_m": 120, "length_m": 14, "name": "BRTS Station"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            net_json = Path(tmp) / "network.json"
+            net_json.write_text(json.dumps(data), encoding="utf-8")
+            scenario = UserNetworkScenario(net_json, build_dir=Path(tmp) / "build")
+            scenario.reload_settings()
+
+            # Verify BRTS lane metadata and bus stop markers
+            net_info = scenario.get_network_info()
+            bus_only_lanes = [ln for ln in net_info.geometry.lanes if ln.bus_only]
+            self.assertEqual(len(bus_only_lanes), 1)
+            self.assertEqual(bus_only_lanes[0].id, "A_B_f_2")
+            self.assertEqual(len(net_info.geometry.bus_stops), 2)
+
+            # Verify compiled SUMO files
+            stops_xml = (Path(tmp) / "build" / "brts_corridor.stops.xml").read_text(encoding="utf-8")
+            self.assertIn('<busStop id="stop_kerb" lane="A_B_f_0"', stops_xml)
+            self.assertIn('<busStop id="stop_brts" lane="A_B_f_2"', stops_xml)
+
+            cmd = [
+                settings.SUMO_BINARY,
+                "-c",
+                scenario.sumocfg_file,
+                "--step-length",
+                str(settings.STEP_LENGTH),
+                "--start",
+                "--quit-on-end",
+                "--no-step-log",
+                "true",
+                "--no-warnings",
+                "true",
+            ]
+            traci.start(cmd, stdout=subprocess.DEVNULL)
+            try:
+                scenario.reset_state()
+                saw_stopped_bus_or_auto = False
+                for _ in range(250):  # 25s
+                    traci.simulationStep()
+                    scenario.on_step()
+                    for vid in traci.vehicle.getIDList():
+                        if traci.vehicle.isStopped(vid):
+                            saw_stopped_bus_or_auto = True
+                self.assertTrue(saw_stopped_bus_or_auto, "Expected buses/autos to stop at configured <busStop>s in SUMO")
+            finally:
+                try:
+                    traci.close(wait=False)
+                except Exception:
+                    pass
+                if hasattr(traci.main, "_connections"):
+                    traci.main._connections.pop("default", None)
+                    traci.main._connections.pop("", None)
+
 
 if __name__ == "__main__":
     unittest.main()

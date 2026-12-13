@@ -2,6 +2,7 @@ import React, { useRef, useEffect, useState } from 'react';
 import type { Vehicle, CameraState, TrafficLightData, ScenarioMetadata, NetworkInfo } from '../types/simulation';
 import { ZoomIn, ZoomOut, Maximize2, Crosshair } from 'lucide-react';
 import { renderGeometryNetwork, type LabelHitRect } from '../utils/geometryRenderer';
+import { drawDistanceGrid } from '../utils/gridRuler';
 
 interface CanvasViewProps {
   vehicles: Vehicle[];
@@ -1379,26 +1380,17 @@ export const CanvasView: React.FC<CanvasViewProps> = ({
       ctx.fillStyle = '#e8e0d2';
       ctx.fillRect(0, 0, width, height);
 
-      // Terrain grid lines
-      ctx.strokeStyle = 'rgba(120, 95, 65, 0.07)';
-      ctx.lineWidth = 1;
-      const gridSpacingPx = 50 * zoom;
-      if (gridSpacingPx > 10) {
-        const startGridX = worldToScreenX(Math.floor((camX - width / (2 * zoom)) / 50) * 50);
-        for (let gx = startGridX; gx < width + 100; gx += gridSpacingPx) {
-          ctx.beginPath();
-          ctx.moveTo(gx, 0);
-          ctx.lineTo(gx, height);
-          ctx.stroke();
-        }
-        const startGridY = worldToScreenY(Math.floor((camY + height / (2 * zoom)) / 50) * 50);
-        for (let gy = startGridY; gy < height + 100; gy += gridSpacingPx) {
-          ctx.beginPath();
-          ctx.moveTo(0, gy);
-          ctx.lineTo(width, gy);
-          ctx.stroke();
-        }
-      }
+      // Terrain distance grid with real-world metre/km ruler labels
+      drawDistanceGrid(ctx, {
+        width,
+        height,
+        camX,
+        camY,
+        zoom,
+        theme: 'light',
+        topOffsetPx: 64,
+        leftOffsetPx: 10,
+      });
 
       // 2. Render Road Network according to active scenario
       if (geometry) {

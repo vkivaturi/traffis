@@ -47,6 +47,7 @@ import type {
   SignalControllerType,
   SignalPhaseDef,
   SignalPlanDef,
+  TransitStopDef,
   UTurnDef,
   UTurnDirection,
   ValidationIssue,
@@ -62,6 +63,7 @@ import {
   validateNetworkProject,
 } from '../utils/networkApi';
 import { renderGeometryNetwork } from '../utils/geometryRenderer';
+import { drawDistanceGrid } from '../utils/gridRuler';
 import './NetworkEditorPage.css';
 
 interface NetworkEditorPageProps {
@@ -162,6 +164,7 @@ const GRID_STEP_M = 10;
 
 const VEHICLE_TYPE_CATALOG: { id: string; label: string; color: string }[] = [
   { id: 'car', label: 'Car', color: '#38bdf8' },
+  { id: 'bus', label: 'Bus', color: '#10b981' },
   { id: 'motorcycle', label: 'Motorcycle', color: '#f59e0b' },
   { id: 'auto_rickshaw', label: 'Auto-Rickshaw', color: '#facc15' },
   { id: 'van', label: 'Van', color: '#a78bfa' },
@@ -730,6 +733,7 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
               ),
             },
             obstacles: prev.obstacles.filter((o) => !removedRoads.has(o.road)),
+            stops: (prev.stops ?? []).filter((st) => !removedRoads.has(st.road)),
           };
         });
         setSelection(null);
@@ -745,6 +749,7 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
             })),
           })),
           obstacles: prev.obstacles.filter((o) => o.road !== target.id),
+          stops: (prev.stops ?? []).filter((st) => st.road !== target.id),
         }));
         setSelection(null);
       } else if (target.kind === 'shape_point') {
@@ -1321,31 +1326,17 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
     const sx = (wx: number) => (wx - camera.x) * camera.zoom + width / 2;
     const sy = (wy: number) => -(wy - camera.y) * camera.zoom + height / 2;
 
-    // 1. Grid
-    const minW = screenToWorld(0, height);
-    const maxW = screenToWorld(width, 0);
-    const step = camera.zoom < 0.7 ? 50 : 10;
-    const startX = Math.floor(minW.x / step) * step;
-    const startY = Math.floor(minW.y / step) * step;
-
-    for (let x = startX; x <= maxW.x; x += step) {
-      const major = Math.abs(x % 50) < 1e-6;
-      ctx.strokeStyle = x === 0 ? 'rgba(56, 189, 248, 0.25)' : major ? 'rgba(148, 163, 184, 0.14)' : 'rgba(148, 163, 184, 0.06)';
-      ctx.lineWidth = major ? 1 : 0.75;
-      ctx.beginPath();
-      ctx.moveTo(sx(x), 0);
-      ctx.lineTo(sx(x), height);
-      ctx.stroke();
-    }
-    for (let y = startY; y <= maxW.y; y += step) {
-      const major = Math.abs(y % 50) < 1e-6;
-      ctx.strokeStyle = y === 0 ? 'rgba(56, 189, 248, 0.25)' : major ? 'rgba(148, 163, 184, 0.14)' : 'rgba(148, 163, 184, 0.06)';
-      ctx.lineWidth = major ? 1 : 0.75;
-      ctx.beginPath();
-      ctx.moveTo(0, sy(y));
-      ctx.lineTo(width, sy(y));
-      ctx.stroke();
-    }
+    // 1. Background Grid with real-world distance ruler labels
+    drawDistanceGrid(ctx, {
+      width,
+      height,
+      camX: camera.x,
+      camY: camera.y,
+      zoom: camera.zoom,
+      theme: 'dark',
+      topOffsetPx: 6,
+      leftOffsetPx: 6,
+    });
 
     // 2. Compiled netconvert geometry overlay (if toggled on)
     if (showCompiledPreview && previewGeometry) {
@@ -1416,10 +1407,23 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
       for (let i = 1; i < pts.length; i++) ctx.lineTo(sx(pts[i][0]), sy(pts[i][1]));
       ctx.stroke();
 
-      // Inner asphalt
-      ctx.strokeStyle = '#1e293b';
+      // Inner asphalt (tinted crimson when road has BRTS bus-only lanes)
+      const hasBusLane =
+        (r.bus_only_lanes_forward?.length ?? 0) > 0 ||
+        (r.bus_only_lanes_backward?.length ?? 0) > 0;
+      ctx.strokeStyle = hasBusLane ? '#451219' : '#1e293b';
       ctx.lineWidth = Math.max(2, roadWpx - 2);
       ctx.stroke();
+
+      if (hasBusLane) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(239, 68, 68, 0.65)';
+        ctx.lineWidth = Math.max(2, project.settings.lane_width_m * camera.zoom * 0.45);
+        ctx.setLineDash([8, 6]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
 
       // Median divider strip (when median_width_m > 0) or yellow/dashed centreline
       if (r.lanes_back > 0 && medianW > 0) {
@@ -1440,6 +1444,27 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
 
       // U-turn markers along the road
       const totalRoadLen = polylineLength(pts);
+      if (camera.zoom >= 0.35 && totalRoadLen >= 10) {
+        const [mx, my] = pointAtDistance(pts, totalRoadLen / 2);
+        const msx = sx(mx);
+        const msy = sy(my) - Math.max(12, roadWpx / 2 + 10);
+        const lenLabel = `${Math.round(totalRoadLen)} m`;
+        ctx.save();
+        ctx.font = '600 10px JetBrains Mono, ui-monospace, monospace';
+        const tw = ctx.measureText(lenLabel).width + 8;
+        ctx.fillStyle = isSelected ? 'rgba(14, 116, 144, 0.88)' : 'rgba(15, 23, 42, 0.78)';
+        ctx.strokeStyle = isSelected ? '#38bdf8' : 'rgba(100, 116, 139, 0.45)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(msx - tw / 2, msy - 7, tw, 14, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = isSelected ? '#e0f2fe' : '#cbd5e1';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(lenLabel, msx, msy);
+        ctx.restore();
+      }
       for (const ut of r.uturns ?? []) {
         const posM = ut.position_m ?? totalRoadLen / 2;
         const [ux, uy] = pointAtDistance(pts, posM);
@@ -1459,6 +1484,36 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(arrow, usx, usy);
+      }
+
+      // Transit stop markers along the road
+      for (const st of project.stops ?? []) {
+        if (st.road !== r.id) continue;
+        const posM =
+          st.direction === 'forward'
+            ? st.position_m
+            : Math.max(0, totalRoadLen - st.position_m);
+        const [stx, sty] = pointAtDistance(pts, posM);
+        const ssx = sx(stx);
+        const ssy = sy(sty);
+        const busSet = new Set(
+          st.direction === 'forward'
+            ? r.bus_only_lanes_forward ?? []
+            : r.bus_only_lanes_backward ?? []
+        );
+        const isBusOnlyStop = busSet.has(st.lane);
+        ctx.fillStyle = '#0f172a';
+        ctx.strokeStyle = isBusOnlyStop ? '#10b981' : '#facc15';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.roundRect(ssx - 9, ssy - 9, 18, 18, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.font = '800 10px Inter, system-ui, sans-serif';
+        ctx.fillStyle = isBusOnlyStop ? '#34d399' : '#fde047';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('B', ssx, ssy);
       }
 
       // Obstacle markers along the road
@@ -1701,6 +1756,87 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
     [commitProject]
   );
 
+  const resizeRoadLength = useCallback(
+    (road: RoadDef, targetLengthM: number) => {
+      const fromJ = junctionsById.get(road.from);
+      const toJ = junctionsById.get(road.to);
+      if (!fromJ || !toJ) return;
+      const currentLen = polylineLength(getRoadPolyline(road, junctionsById));
+      if (currentLen < 1e-3 || Math.abs(targetLengthM - currentLen) < 0.5) return;
+
+      const scale = targetLengthM / currentLen;
+      const round1 = (v: number) => Math.round(v * 10) / 10;
+      const newToX = round1(fromJ.x + (toJ.x - fromJ.x) * scale);
+      const newToY = round1(fromJ.y + (toJ.y - fromJ.y) * scale);
+      const dx = round1(newToX - toJ.x);
+      const dy = round1(newToY - toJ.y);
+
+      const scaledPoints: BendPoint[] = road.points.map((pt): BendPoint => {
+        const nx = round1(fromJ.x + (pt[0] - fromJ.x) * scale);
+        const ny = round1(fromJ.y + (pt[1] - fromJ.y) * scale);
+        return pt[2] !== undefined ? [nx, ny, pt[2]] : [nx, ny];
+      });
+
+      // Find downstream connected component starting at road.to without crossing `road`.
+      // If it doesn't loop back to road.from, shift the whole downstream branch by (dx, dy)
+      // so other road lengths stay preserved.
+      const downstream = new Set<string>([road.to]);
+      const queue: string[] = [road.to];
+      let reachesFrom = false;
+      while (queue.length > 0) {
+        const cur = queue.shift()!;
+        for (const r of project.roads) {
+          if (r.id === road.id) continue;
+          const nxt = r.from === cur ? r.to : r.to === cur ? r.from : null;
+          if (!nxt) continue;
+          if (nxt === road.from) {
+            reachesFrom = true;
+            break;
+          }
+          if (!downstream.has(nxt)) {
+            downstream.add(nxt);
+            queue.push(nxt);
+          }
+        }
+        if (reachesFrom) break;
+      }
+
+      const movedJunctions = reachesFrom ? new Set<string>([road.to]) : downstream;
+
+      commitProject((prev) => ({
+        ...prev,
+        junctions: prev.junctions.map((j) =>
+          movedJunctions.has(j.id)
+            ? { ...j, x: round1(j.x + dx), y: round1(j.y + dy) }
+            : j
+        ),
+        roads: prev.roads.map((r) => {
+          if (r.id === road.id) {
+            return { ...r, points: scaledPoints };
+          }
+          if (
+            !reachesFrom &&
+            movedJunctions.has(r.from) &&
+            movedJunctions.has(r.to) &&
+            r.points.length > 0
+          ) {
+            return {
+              ...r,
+              points: r.points.map((pt): BendPoint => {
+                const nx = round1(pt[0] + dx);
+                const ny = round1(pt[1] + dy);
+                return pt[2] !== undefined ? [nx, ny, pt[2]] : [nx, ny];
+              }),
+            };
+          }
+          return r;
+        }),
+      }));
+      setStatusMessage(`Resized road '${road.id}' to ${Math.round(targetLengthM)} m.`);
+    },
+    [junctionsById, project.roads, commitProject]
+  );
+
   const splitRoadWithSignal = useCallback(
     (road: RoadDef) => {
       const poly = getRoadPolyline(road, junctionsById);
@@ -1804,12 +1940,46 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
             ? { ...obs, road: rBId }
             : { ...obs, road: rAId, position_m: Math.max(0, Math.round(pos - midDist)) };
         });
+        // Re-map stops on the split road to the appropriate half
+        const nextStops = (prev.stops ?? []).map((st) => {
+          if (st.road !== road.id) return st;
+          const pos = st.position_m ?? 0;
+          if (st.direction === 'forward') {
+            return pos < midDist
+              ? { ...st, road: rAId }
+              : { ...st, road: rBId, position_m: Math.max(0, Math.round(pos - midDist)) };
+          }
+          return pos < midDist
+            ? { ...st, road: rBId }
+            : { ...st, road: rAId, position_m: Math.max(0, Math.round(pos - midDist)) };
+        });
+
+        // Create a ready-to-edit static signal plan for the newly inserted traffic light
+        const newSignalApproaches: string[] = [];
+        if (roadA.lanes >= 1) newSignalApproaches.push(rAId);
+        if (roadB.lanes_back >= 1) newSignalApproaches.push(rBId);
+        const newSignalPlan: SignalPlanDef = {
+          junction: newJId,
+          controller: 'static',
+          amber_s: 3,
+          all_red_s: 2,
+          offset_s: 0,
+          max_gap_s: 3,
+          free_turn_approaches: [],
+          phases: newSignalApproaches.map((rid, idx) => ({
+            approaches: [rid],
+            green_s: 25,
+            name: `Phase ${idx + 1}`,
+          })),
+        };
+
         return {
           ...prev,
           junctions: [...prev.junctions, newJunction],
           roads: nextRoads,
-          signals: nextSignals,
+          signals: newSignalApproaches.length > 0 ? [...nextSignals, newSignalPlan] : nextSignals,
           obstacles: nextObstacles,
+          stops: nextStops,
         };
       });
 
@@ -2180,8 +2350,9 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                     project.roads,
                     junctionsById
                   );
-                  const controller: SignalControllerType =
-                    selectedSignalPlan?.controller ?? 'auto';
+                  const controller: SignalControllerType = selectedSignalPlan
+                    ? (selectedSignalPlan.controller ?? 'static')
+                    : 'auto';
                   const isAdaptive = controller === 'actuated' || controller === 'delay_based';
                   const phases = selectedSignalPlan?.phases ?? [];
                   const amberS = selectedSignalPlan?.amber_s ?? 3;
@@ -2753,9 +2924,24 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                 </div>
 
                 <div className="ne-field-label ne-mono">
-                  {selectedRoad.from} → {selectedRoad.to} ·{' '}
-                  {Math.round(polylineLength(getRoadPolyline(selectedRoad, junctionsById)))} m
+                  {selectedRoad.from} → {selectedRoad.to}
                 </div>
+
+                <label className="ne-field">
+                  <span className="ne-field-label">Road Length (m)</span>
+                  <NumericInput
+                    min={10}
+                    max={5000}
+                    fallback={Math.max(
+                      10,
+                      Math.round(polylineLength(getRoadPolyline(selectedRoad, junctionsById)))
+                    )}
+                    value={Math.round(polylineLength(getRoadPolyline(selectedRoad, junctionsById)))}
+                    onCommit={(len) => resizeRoadLength(selectedRoad, len)}
+                    title="Resize this road to an exact real-world length in metres"
+                    className="ne-input ne-input-full ne-mono"
+                  />
+                </label>
 
                 <button
                   type="button"
@@ -3368,6 +3554,302 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                     );
                   })()}
                 </div>
+
+                {/* BRTS Bus-Only Lanes Configuration */}
+                <div className="ne-subtle-divider">
+                  <span className="ne-field-label" style={{ color: '#fca5a5' }}>
+                    BRTS Bus-Only Lanes
+                  </span>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                      <span style={{ fontSize: '10px', color: '#94a3b8' }}>
+                        Forward ({selectedRoad.from}→{selectedRoad.to})
+                      </span>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
+                        {Array.from({ length: selectedRoad.lanes }, (_, lidx) => {
+                          const cur = selectedRoad.bus_only_lanes_forward ?? [];
+                          const active = cur.includes(lidx);
+                          return (
+                            <button
+                              key={lidx}
+                              type="button"
+                              onClick={() => {
+                                const next = active
+                                  ? cur.filter((x) => x !== lidx)
+                                  : [...cur, lidx].sort((a, b) => a - b);
+                                commitProject((prev) => ({
+                                  ...prev,
+                                  roads: prev.roads.map((r) =>
+                                    r.id === selectedRoad.id
+                                      ? { ...r, bus_only_lanes_forward: next }
+                                      : r
+                                  ),
+                                }));
+                              }}
+                              style={{
+                                fontSize: '10px',
+                                padding: '3px 7px',
+                                borderRadius: '5px',
+                                border: active ? '1px solid #ef4444' : '1px solid #334155',
+                                backgroundColor: active ? 'rgba(220, 38, 38, 0.25)' : '#0b1120',
+                                color: active ? '#fca5a5' : '#94a3b8',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              Lane {lidx}
+                              {lidx === 0 ? ' (kerb)' : ''}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {selectedRoad.lanes_back > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                        <span style={{ fontSize: '10px', color: '#94a3b8' }}>
+                          Backward ({selectedRoad.to}→{selectedRoad.from})
+                        </span>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
+                          {Array.from({ length: selectedRoad.lanes_back }, (_, lidx) => {
+                            const cur = selectedRoad.bus_only_lanes_backward ?? [];
+                            const active = cur.includes(lidx);
+                            return (
+                              <button
+                                key={lidx}
+                                type="button"
+                                onClick={() => {
+                                  const next = active
+                                    ? cur.filter((x) => x !== lidx)
+                                    : [...cur, lidx].sort((a, b) => a - b);
+                                  commitProject((prev) => ({
+                                    ...prev,
+                                    roads: prev.roads.map((r) =>
+                                      r.id === selectedRoad.id
+                                        ? { ...r, bus_only_lanes_backward: next }
+                                        : r
+                                    ),
+                                  }));
+                                }}
+                                style={{
+                                  fontSize: '10px',
+                                  padding: '3px 7px',
+                                  borderRadius: '5px',
+                                  border: active ? '1px solid #ef4444' : '1px solid #334155',
+                                  backgroundColor: active ? 'rgba(220, 38, 38, 0.25)' : '#0b1120',
+                                  color: active ? '#fca5a5' : '#94a3b8',
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                Lane {lidx}
+                                {lidx === 0 ? ' (kerb)' : ''}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Transit Stop Points (Bus / Auto-Rickshaw) */}
+                <div className="ne-subtle-divider">
+                  {(() => {
+                    const roadStops = (project.stops ?? []).filter(
+                      (st) => st.road === selectedRoad.id
+                    );
+                    const roadLen = polylineLength(getRoadPolyline(selectedRoad, junctionsById));
+                    return (
+                      <>
+                        <div className="ne-section-head">
+                          <span className="ne-field-label" style={{ color: '#6ee7b7' }}>
+                            Bus / Auto Stops ({roadStops.length})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const existingIds = new Set((project.stops ?? []).map((s) => s.id));
+                              const newId = nextUniqueId('stop_', existingIds);
+                              const newStop: TransitStopDef = {
+                                id: newId,
+                                road: selectedRoad.id,
+                                direction: 'forward',
+                                lane: 0,
+                                position_m: Math.max(5, Math.round(roadLen / 2)),
+                                length_m: 14,
+                                name: `Stop ${existingIds.size + 1}`,
+                              };
+                              commitProject((prev) => ({
+                                ...prev,
+                                stops: [...(prev.stops ?? []), newStop],
+                              }));
+                            }}
+                            className="ne-link-btn ne-link-sky"
+                          >
+                            <Plus size={12} />
+                            Add Stop
+                          </button>
+                        </div>
+
+                        {roadStops.map((st) => {
+                          const maxLaneIdx = Math.max(
+                            0,
+                            (st.direction === 'forward'
+                              ? selectedRoad.lanes
+                              : selectedRoad.lanes_back) - 1
+                          );
+                          return (
+                            <div
+                              key={st.id}
+                              style={{
+                                padding: '8px',
+                                borderRadius: '7px',
+                                border: '1px solid #1e293b',
+                                backgroundColor: '#0b1120',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: '6px',
+                              }}
+                            >
+                              <div className="ne-section-head">
+                                <span
+                                  style={{ fontSize: '11px', fontWeight: 600, color: '#34d399' }}
+                                >
+                                  Stop · {st.id}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    commitProject((prev) => ({
+                                      ...prev,
+                                      stops: (prev.stops ?? []).filter((s) => s.id !== st.id),
+                                    }))
+                                  }
+                                  className="ne-link-btn ne-link-rose"
+                                  title="Remove stop"
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </div>
+
+                              <label className="ne-field">
+                                <span className="ne-field-label">Stop Name</span>
+                                <input
+                                  type="text"
+                                  value={st.name ?? ''}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    commitProject((prev) => ({
+                                      ...prev,
+                                      stops: (prev.stops ?? []).map((s) =>
+                                        s.id === st.id ? { ...s, name: val || null } : s
+                                      ),
+                                    }));
+                                  }}
+                                  className="ne-input ne-input-full"
+                                />
+                              </label>
+
+                              <div className="ne-grid-2">
+                                <label className="ne-field">
+                                  <span className="ne-field-label">Direction</span>
+                                  <select
+                                    value={st.direction}
+                                    onChange={(e) => {
+                                      const direction = e.target.value as RoadDirection;
+                                      const dirLanes =
+                                        direction === 'forward'
+                                          ? selectedRoad.lanes
+                                          : selectedRoad.lanes_back;
+                                      commitProject((prev) => ({
+                                        ...prev,
+                                        stops: (prev.stops ?? []).map((s) =>
+                                          s.id === st.id
+                                            ? {
+                                                ...s,
+                                                direction,
+                                                lane: Math.min(s.lane, Math.max(0, dirLanes - 1)),
+                                              }
+                                            : s
+                                        ),
+                                      }));
+                                    }}
+                                    className="ne-select ne-select-full"
+                                  >
+                                    <option value="forward">
+                                      Forward ({selectedRoad.from}→{selectedRoad.to})
+                                    </option>
+                                    {selectedRoad.lanes_back > 0 && (
+                                      <option value="backward">
+                                        Backward ({selectedRoad.to}→{selectedRoad.from})
+                                      </option>
+                                    )}
+                                  </select>
+                                </label>
+                                <label className="ne-field">
+                                  <span className="ne-field-label">Lane (0=leftmost)</span>
+                                  <NumericInput
+                                    min={0}
+                                    max={maxLaneIdx}
+                                    fallback={0}
+                                    value={st.lane}
+                                    onCommit={(lane) =>
+                                      commitProject((prev) => ({
+                                        ...prev,
+                                        stops: (prev.stops ?? []).map((s) =>
+                                          s.id === st.id ? { ...s, lane } : s
+                                        ),
+                                      }))
+                                    }
+                                    className="ne-input ne-input-full ne-mono"
+                                  />
+                                </label>
+                              </div>
+
+                              <div className="ne-grid-2">
+                                <label className="ne-field">
+                                  <span className="ne-field-label">Position (m)</span>
+                                  <NumericInput
+                                    min={0}
+                                    max={Math.max(10, Math.round(roadLen - 5))}
+                                    fallback={Math.round(roadLen / 2)}
+                                    value={st.position_m}
+                                    onCommit={(position_m) =>
+                                      commitProject((prev) => ({
+                                        ...prev,
+                                        stops: (prev.stops ?? []).map((s) =>
+                                          s.id === st.id ? { ...s, position_m } : s
+                                        ),
+                                      }))
+                                    }
+                                    className="ne-input ne-input-full ne-mono"
+                                  />
+                                </label>
+                                <label className="ne-field">
+                                  <span className="ne-field-label">Bay Length (m)</span>
+                                  <NumericInput
+                                    min={4}
+                                    max={60}
+                                    fallback={14}
+                                    value={st.length_m}
+                                    onCommit={(length_m) =>
+                                      commitProject((prev) => ({
+                                        ...prev,
+                                        stops: (prev.stops ?? []).map((s) =>
+                                          s.id === st.id ? { ...s, length_m } : s
+                                        ),
+                                      }))
+                                    }
+                                    className="ne-input ne-input-full ne-mono"
+                                  />
+                                </label>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </>
+                    );
+                  })()}
+                </div>
               </>
             ) : selectedLandmark ? (
               <>
@@ -3583,6 +4065,81 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                       className="ne-input ne-input-full ne-mono"
                     />
                   </label>
+                </div>
+
+                {/* Global Transit Stop Settings (Bus & Auto-Rickshaw) */}
+                <div className="ne-subtle-divider">
+                  <span style={{ fontSize: '12px', fontWeight: 600, color: '#6ee7b7' }}>
+                    Bus &amp; Auto Stop Settings
+                  </span>
+                  <div className="ne-grid-2">
+                    <label className="ne-field">
+                      <span className="ne-field-label">Bus Stop %</span>
+                      <NumericInput
+                        min={0}
+                        max={100}
+                        fallback={100}
+                        value={project.settings.bus_stop_prob_pct ?? 100}
+                        onCommit={(bus_stop_prob_pct) =>
+                          commitProject((prev) => ({
+                            ...prev,
+                            settings: { ...prev.settings, bus_stop_prob_pct },
+                          }))
+                        }
+                        className="ne-input ne-input-full ne-mono"
+                      />
+                    </label>
+                    <label className="ne-field">
+                      <span className="ne-field-label">Bus Dwell (s)</span>
+                      <NumericInput
+                        min={1}
+                        max={120}
+                        fallback={15}
+                        value={project.settings.bus_stop_duration_s ?? 15}
+                        onCommit={(bus_stop_duration_s) =>
+                          commitProject((prev) => ({
+                            ...prev,
+                            settings: { ...prev.settings, bus_stop_duration_s },
+                          }))
+                        }
+                        className="ne-input ne-input-full ne-mono"
+                      />
+                    </label>
+                  </div>
+                  <div className="ne-grid-2">
+                    <label className="ne-field">
+                      <span className="ne-field-label">Auto Stop %</span>
+                      <NumericInput
+                        min={0}
+                        max={100}
+                        fallback={10}
+                        value={project.settings.auto_stop_prob_pct ?? 10}
+                        onCommit={(auto_stop_prob_pct) =>
+                          commitProject((prev) => ({
+                            ...prev,
+                            settings: { ...prev.settings, auto_stop_prob_pct },
+                          }))
+                        }
+                        className="ne-input ne-input-full ne-mono"
+                      />
+                    </label>
+                    <label className="ne-field">
+                      <span className="ne-field-label">Auto Dwell (s)</span>
+                      <NumericInput
+                        min={1}
+                        max={120}
+                        fallback={8}
+                        value={project.settings.auto_stop_duration_s ?? 8}
+                        onCommit={(auto_stop_duration_s) =>
+                          commitProject((prev) => ({
+                            ...prev,
+                            settings: { ...prev.settings, auto_stop_duration_s },
+                          }))
+                        }
+                        className="ne-input ne-input-full ne-mono"
+                      />
+                    </label>
+                  </div>
                 </div>
 
                 {/* Driving Behaviour Spectrum */}

@@ -11,7 +11,7 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from xml.sax.saxutils import quoteattr
 
 from ..config import resolve_sumo_binary, settings
@@ -36,7 +36,7 @@ from .schema import (
 
 logger = logging.getLogger("network_compiler")
 
-COMPILER_VERSION = "11"
+COMPILER_VERSION = "13"
 
 
 def write_text_safe(path: Path, content: str) -> None:
@@ -78,8 +78,10 @@ class CompileResult:
     tll_file: Optional[Path]
     content_hash: str
     from_cache: bool
+    stops_file: Optional[Path] = None
     warnings: List[str] = field(default_factory=list)
     flow_routes: Dict[str, List[str]] = field(default_factory=dict)  # flow_id -> list of edge IDs
+    stop_meta: Dict[str, Dict[str, Any]] = field(default_factory=dict)  # stop_id -> {edge, lane, start_pos, end_pos, bus_only, name}
 
 
 def compute_project_hash(project: NetworkProject) -> str:
@@ -369,6 +371,13 @@ def _write_edg_xml(project: NetworkProject, layout: _RoadLayout, path: Path) -> 
         if obs.kind == "lane_closure":
             closures[(obs.road, obs.direction)].add(obs.lane)
 
+    bus_lanes: Dict[Tuple[str, str], Set[int]] = defaultdict(set)
+    for r in project.roads:
+        for lidx in r.bus_only_lanes_forward:
+            bus_lanes[(r.id, "forward")].add(lidx)
+        for lidx in r.bus_only_lanes_backward:
+            bus_lanes[(r.id, "backward")].add(lidx)
+
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<edges xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
@@ -378,15 +387,20 @@ def _write_edg_xml(project: NetworkProject, layout: _RoadLayout, path: Path) -> 
     for edge in layout.edges:
         shape_str = " ".join(f"{p[0]:g},{p[1]:g}" for p in edge.shape) if edge.shape else ""
         shape_attr = f" shape={quoteattr(shape_str)}" if shape_str else ""
-        closed_lanes = sorted(closures.get((edge.road_id, edge.direction), set()))
+        closed_set = closures.get((edge.road_id, edge.direction), set())
+        bus_set = bus_lanes.get((edge.road_id, edge.direction), set()) - closed_set
+        special_lanes = sorted(closed_set | bus_set)
         header = (
             f'    <edge id={quoteattr(edge.id)} from={quoteattr(edge.from_node)} to={quoteattr(edge.to_node)} '
             f'numLanes="{edge.num_lanes}" speed="{edge.speed_ms:.3f}" width="{edge.width:g}"{shape_attr}'
         )
-        if closed_lanes:
+        if special_lanes:
             lines.append(header + ">")
-            for lane_idx in closed_lanes:
-                lines.append(f'        <lane index="{lane_idx}" disallow="all"/>')
+            for lane_idx in special_lanes:
+                if lane_idx in closed_set:
+                    lines.append(f'        <lane index="{lane_idx}" disallow="all"/>')
+                else:
+                    lines.append(f'        <lane index="{lane_idx}" allow="bus"/>')
             lines.append("    </edge>")
         else:
             lines.append(header + "/>")
@@ -806,28 +820,103 @@ def _write_rou_xml(
 
     is_chaotic = project.settings.driving_style == "chaotic"
     depart_pos_lat_attr = ' departPosLat="random"' if is_chaotic else ""
-    depart_lane_val = "random" if is_chaotic else "best"
     for flow in project.demand.flows:
         if flow.vehs_per_hour <= 0 or flow.id not in flow_routes:
             continue
         lines.append(
             f'    <flow id={quoteattr(flow.id)} route={quoteattr(f"r_{flow.id}")} type="user_mix" '
             f'begin="0" end="100000" vehsPerHour="{flow.vehs_per_hour:g}" '
-            f'departLane="{depart_lane_val}"{depart_pos_lat_attr} departSpeed="desired"/>'
+            f'departLane="best" departPos="base"{depart_pos_lat_attr} departSpeed="max"/>'
         )
     for utf in layout.uturn_flows:
         lines.append(
             f'    <flow id={quoteattr(utf.id)} route={quoteattr(utf.route_id)} type="user_mix" '
             f'begin="0" end="100000" vehsPerHour="{utf.vehs_per_hour:g}" '
-            f'departLane="best" departSpeed="desired"/>'
+            f'departLane="best" departPos="base" departSpeed="max"/>'
         )
 
     lines.append("</routes>")
     write_text_safe(path, "\n".join(lines) + "\n")
 
 
-def _write_sumocfg(net_name: str, rou_name: str, tll_name: Optional[str], path: Path) -> None:
-    add_line = f'        <additional-files value={quoteattr(tll_name)}/>\n' if tll_name else ""
+def _write_stops_xml(
+    project: NetworkProject,
+    layout: _RoadLayout,
+    lane_lengths: Dict[str, float],
+    path: Path,
+    warnings: List[str],
+) -> Tuple[Optional[Path], Dict[str, Dict[str, Any]]]:
+    if not project.stops:
+        if path.exists():
+            path.unlink(missing_ok=True)
+        return None, {}
+
+    roads_by_id = {r.id: r for r in project.roads}
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<additional xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+        'xsi:noNamespaceSchemaLocation="http://sumo.dlr.de/xsd/additional_file.xsd">',
+    ]
+    stop_meta: Dict[str, Dict[str, Any]] = {}
+
+    for st in project.stops:
+        sub_edges = layout.road_edges.get((st.road, st.direction)) or []
+        pos_m = st.position_m
+        target_spec = sub_edges[0] if sub_edges else None
+        local_pos = pos_m
+        for sp in sub_edges:
+            if sp.start_dist_m <= pos_m <= sp.end_dist_m:
+                target_spec = sp
+                local_pos = pos_m - sp.start_dist_m
+                break
+        eid = target_spec.id if target_spec else edge_id_for(st.road, st.direction)
+        lid = f"{eid}_{st.lane}"
+        compiled_len = lane_lengths.get(lid)
+        if compiled_len is None or compiled_len <= 1.0:
+            warnings.append(f"Transit stop '{st.id}' skipped because lane '{lid}' was not found in compiled network.")
+            continue
+
+        stop_len = min(st.length_m, max(4.0, compiled_len - 2.0))
+        start_pos = max(1.0, min(local_pos, compiled_len - stop_len - 1.0))
+        end_pos = min(compiled_len - 0.5, start_pos + stop_len)
+        if end_pos <= start_pos + 1.0:
+            start_pos = max(0.5, compiled_len - 5.0)
+            end_pos = compiled_len - 0.5
+
+        road = roads_by_id.get(st.road)
+        bus_only_set = set(
+            (road.bus_only_lanes_forward if st.direction == "forward" else road.bus_only_lanes_backward)
+            if road
+            else []
+        )
+        is_bus_only = st.lane in bus_only_set
+        name_val = st.name or st.id
+        lines.append(
+            f'    <busStop id={quoteattr(st.id)} lane={quoteattr(lid)} '
+            f'startPos="{start_pos:.2f}" endPos="{end_pos:.2f}" name={quoteattr(name_val)}/>'
+        )
+        stop_meta[st.id] = {
+            "edge": eid,
+            "lane": lid,
+            "start_pos": round(start_pos, 2),
+            "end_pos": round(end_pos, 2),
+            "bus_only": is_bus_only,
+            "name": name_val,
+        }
+
+    lines.append("</additional>")
+    if not stop_meta:
+        if path.exists():
+            path.unlink(missing_ok=True)
+        return None, {}
+
+    write_text_safe(path, "\n".join(lines) + "\n")
+    return path, stop_meta
+
+
+def _write_sumocfg(net_name: str, rou_name: str, additional_files: List[str], path: Path) -> None:
+    add_val = ",".join(additional_files)
+    add_line = f'        <additional-files value={quoteattr(add_val)}/>\n' if add_val else ""
     xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <configuration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://sumo.dlr.de/xsd/sumoConfiguration.xsd">
     <input>
@@ -841,6 +930,7 @@ def _write_sumocfg(net_name: str, rou_name: str, tll_name: Optional[str], path: 
     </time>
     <processing>
         <collision.action value="none"/>
+        <extrapolate-departpos value="true"/>
         <time-to-impatience value="5"/>
         <time-to-teleport value="30"/>
     </processing>
@@ -869,6 +959,7 @@ def compile_network(project: NetworkProject, build_dir: Path, force: bool = Fals
     netccfg_file = build_dir / f"{nid}.netccfg"
     net_file = build_dir / f"{nid}.net.xml"
     tll_file = build_dir / f"{nid}.tll.xml"
+    stops_file = build_dir / f"{nid}.stops.xml"
     rou_file = build_dir / f"{nid}.rou.xml"
     sumocfg_file = build_dir / f"{nid}.sumocfg"
     meta_file = build_dir / ".build_meta.json"
@@ -885,10 +976,12 @@ def compile_network(project: NetworkProject, build_dir: Path, force: bool = Fals
                     route_file=rou_file,
                     sumocfg_file=sumocfg_file,
                     tll_file=tll_file if meta.get("has_tll") and tll_file.is_file() else None,
+                    stops_file=stops_file if meta.get("has_stops") and stops_file.is_file() else None,
                     content_hash=content_hash,
                     from_cache=True,
                     warnings=meta.get("warnings", []),
                     flow_routes=meta.get("flow_routes", {}),
+                    stop_meta=meta.get("stop_meta", {}),
                 )
         except Exception:
             pass
@@ -919,11 +1012,14 @@ def compile_network(project: NetworkProject, build_dir: Path, force: bool = Fals
     if written_tll is None and tll_file.exists():
         tll_file.unlink(missing_ok=True)
 
+    written_stops, stop_meta = _write_stops_xml(project, layout, lane_lengths, stops_file, warnings)
+
     _write_rou_xml(project, layout, flow_routes, lane_lengths, rou_file, warnings)
+    additional_files = [f.name for f in (written_tll, written_stops) if f is not None]
     _write_sumocfg(
         net_file.name,
         rou_file.name,
-        written_tll.name if written_tll else None,
+        additional_files,
         sumocfg_file,
     )
 
@@ -933,15 +1029,17 @@ def compile_network(project: NetworkProject, build_dir: Path, force: bool = Fals
             {
                 "hash": content_hash,
                 "has_tll": written_tll is not None,
+                "has_stops": written_stops is not None,
                 "warnings": warnings,
                 "flow_routes": flow_routes,
+                "stop_meta": stop_meta,
             },
             indent=2,
         )
         + "\n",
     )
 
-    logger.info("Compiled user network '%s' into %s (%d flows)", nid, build_dir, len(flow_routes))
+    logger.info("Compiled user network '%s' into %s (%d flows, %d stops)", nid, build_dir, len(flow_routes), len(stop_meta))
     return CompileResult(
         network_id=nid,
         build_dir=build_dir,
@@ -949,8 +1047,10 @@ def compile_network(project: NetworkProject, build_dir: Path, force: bool = Fals
         route_file=rou_file,
         sumocfg_file=sumocfg_file,
         tll_file=written_tll,
+        stops_file=written_stops,
         content_hash=content_hash,
         from_cache=False,
         warnings=warnings,
         flow_routes=flow_routes,
+        stop_meta=stop_meta,
     )
