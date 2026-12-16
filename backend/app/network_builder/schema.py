@@ -225,7 +225,7 @@ class JunctionDef(BaseModel):
     id: str
     x: float
     y: float
-    type: Literal["priority", "right_before_left", "allway_stop", "traffic_light"] = "priority"
+    type: Literal["priority", "right_before_left", "allway_stop", "traffic_light", "zipper"] = "priority"
     label: Optional[str] = None
 
 

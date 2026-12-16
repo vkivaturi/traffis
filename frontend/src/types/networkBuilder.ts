@@ -7,7 +7,7 @@ export type DrivingStyle =
   | 'normal'
   | 'aggressive'
   | 'chaotic';
-export type JunctionType = 'priority' | 'right_before_left' | 'allway_stop' | 'traffic_light';
+export type JunctionType = 'priority' | 'right_before_left' | 'allway_stop' | 'traffic_light' | 'zipper';
 export type ObstacleKind = 'blockage' | 'lane_closure';
 export type RoadDirection = 'forward' | 'backward';
 export type UTurnDirection = 'forward' | 'backward' | 'both';

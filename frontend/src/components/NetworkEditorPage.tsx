@@ -1686,6 +1686,8 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
           ? '#f59e0b'
           : j.type === 'allway_stop'
           ? '#ef4444'
+          : j.type === 'zipper'
+          ? '#14b8a6'
           : '#38bdf8';
       ctx.strokeStyle = isSelected || isRoadStart ? '#ffffff' : '#0f172a';
       ctx.lineWidth = isSelected || isRoadStart ? 3 : 2;
@@ -2328,6 +2330,7 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                     className="ne-select ne-select-full"
                   >
                     <option value="priority">Priority (Unsignalised)</option>
+                    <option value="zipper">Zipper Merge (Fair Alternating)</option>
                     <option value="traffic_light">Traffic Light (Signalised)</option>
                     <option value="right_before_left">Right Before Left</option>
                     <option value="allway_stop">All-Way Stop</option>
