@@ -28,6 +28,7 @@ from ..schemas import (
     NetworkGeometry,
     NetworkInfo,
     ODMetrics,
+    PedestrianCrossingMarker,
     ScenarioMetadata,
     SignalGroupTiming,
     SignalHead,
@@ -38,6 +39,7 @@ from ..schemas import (
 )
 from .compiler import CompileResult, compile_network
 from .schema import (
+    DEFAULT_VEHICLE_OCCUPANCY,
     NetworkProject,
     edge_id_for,
     road_polyline,
@@ -355,6 +357,22 @@ class UserNetworkScenario(BaseScenario):
                     )
                 )
 
+        crossings: List[PedestrianCrossingMarker] = []
+        if self._compile_result and self._compile_result.crossing_meta:
+            for cm in self._compile_result.crossing_meta:
+                crossings.append(
+                    PedestrianCrossingMarker(
+                        id=str(cm.get("id", "")),
+                        tl_id=str(cm.get("tl_id", "")),
+                        name=str(cm.get("name", "")),
+                        x=float(cm.get("x", 0.0)),
+                        y=float(cm.get("y", 0.0)),
+                        heading=float(cm.get("heading", 0.0)),
+                        width_m=float(cm.get("width_m", 4.0)),
+                        road_width_m=float(cm.get("road_width_m", 12.8)),
+                    )
+                )
+
         self._network_info = NetworkInfo(
             scenario=self.get_metadata(),
             road_length=round(geo.total_edge_length, 1),
@@ -373,6 +391,7 @@ class UserNetworkScenario(BaseScenario):
                 callouts=callouts,
                 landmarks=landmarks,
                 bus_stops=bus_stops,
+                crossings=crossings,
                 title=self.project.title or None,
                 signal_heads=self._signal_heads,
                 bounds=self.bounds,
@@ -465,10 +484,12 @@ class UserNetworkScenario(BaseScenario):
         self.inflow: Dict[str, int] = defaultdict(int)
         self.outflow: Dict[str, int] = defaultdict(int)
         self.flow_arrived: Dict[str, int] = defaultdict(int)
+        self.flow_persons: Dict[str, float] = defaultdict(float)
         self.flow_travel_sum: Dict[str, float] = defaultdict(float)
         self.delay_sum: Dict[str, float] = defaultdict(float)
         self.delay_n: Dict[str, int] = defaultdict(int)
         self.depart_time: Dict[str, float] = {}
+        self.veh_type_map: Dict[str, str] = {}
         self.free_flow_s: Dict[str, float] = {}
         self.route_length_m: Dict[str, float] = {}
         self.uturn_count = 0
@@ -476,12 +497,14 @@ class UserNetworkScenario(BaseScenario):
         self.stopped_ticks: Dict[str, int] = {}
         self.nudged_ids: Set[str] = set()
         self._rng = random.Random(42)
-        self._stops_by_edge: Dict[str, List[Tuple[str, bool]]] = defaultdict(list)
+        self._stops_by_edge: Dict[str, List[Tuple[str, bool, bool]]] = defaultdict(list)
         if self._compile_result and self._compile_result.stop_meta:
             for sid, sm in self._compile_result.stop_meta.items():
                 eid = sm.get("edge")
                 if eid:
-                    self._stops_by_edge[str(eid)].append((sid, bool(sm.get("bus_only", False))))
+                    self._stops_by_edge[str(eid)].append(
+                        (sid, bool(sm.get("bus_only", False)), bool(sm.get("allows_bus", True)))
+                    )
 
     def reset_state(self) -> None:
         self._reset_metrics()
@@ -503,8 +526,14 @@ class UserNetworkScenario(BaseScenario):
             self.route_length_m[fid] = total_len
 
     def _flow_id_of(self, veh_id: str) -> Optional[str]:
-        fid = veh_id.split(".", 1)[0]
-        return fid if fid in self._flow_map else None
+        base = veh_id.split(".", 1)[0]
+        if base in self._flow_map:
+            return base
+        if "__" in base:
+            fid = base.rsplit("__", 1)[0]
+            if fid in self._flow_map:
+                return fid
+        return None
 
     def _assign_transit_stops(self, vid: str) -> None:
         """Schedule native SUMO <busStop> dwells for departing buses and auto-rickshaws."""
@@ -524,8 +553,10 @@ class UserNetworkScenario(BaseScenario):
                 return
             route_edges = traci.vehicle.getRoute(vid)
             for eid in route_edges:
-                for sid, is_bus_only in self._stops_by_edge.get(eid, ()):
+                for sid, is_bus_only, allows_bus in self._stops_by_edge.get(eid, ()):
                     if is_bus_only and vtype != "bus":
+                        continue
+                    if vtype == "bus" and not allows_bus:
                         continue
                     if self._rng.random() * 100.0 < prob:
                         try:
@@ -535,6 +566,21 @@ class UserNetworkScenario(BaseScenario):
         except traci.TraCIException:
             pass
 
+    def _vtype_of_vehicle(self, vid: str) -> str:
+        vt = self.veh_type_map.pop(vid, None)
+        if vt:
+            return vt
+        base = vid.split(".", 1)[0]
+        if "__" in base:
+            return base.rsplit("__", 1)[1]
+        return "car"
+
+    def _occupancy_for(self, vtype: str) -> float:
+        occ_map = self.project.settings.vehicle_occupancy
+        if vtype in occ_map:
+            return float(occ_map[vtype])
+        return float(DEFAULT_VEHICLE_OCCUPANCY.get(vtype, 1.0))
+
     def on_step(self) -> None:
         now = traci.simulation.getTime()
         for vid in traci.simulation.getDepartedIDList():
@@ -543,16 +589,22 @@ class UserNetworkScenario(BaseScenario):
                 orig, _ = self._flow_map[fid]
                 self.inflow[orig] += 1
                 self.depart_time[vid] = now
+            try:
+                self.veh_type_map[vid] = traci.vehicle.getTypeID(vid)
+            except traci.TraCIException:
+                pass
             self._assign_transit_stops(vid)
 
         for vid in traci.simulation.getArrivedIDList():
             fid = self._flow_id_of(vid)
+            vtype = self._vtype_of_vehicle(vid)
             if not fid:
                 continue
             orig, dest = self._flow_map[fid]
             if orig == dest:
                 self.uturn_count += 1
             self.flow_arrived[fid] += 1
+            self.flow_persons[fid] += self._occupancy_for(vtype)
             self.outflow[dest] += 1
             t0 = self.depart_time.pop(vid, None)
             if t0 is not None:
@@ -688,17 +740,29 @@ class UserNetworkScenario(BaseScenario):
         ]
 
         od = []
+        total_persons = 0
         for f in self.project.demand.flows:
             arrived = self.flow_arrived[f.id]
+            persons_raw = self.flow_persons[f.id]
+            persons_int = round(persons_raw)
+            total_persons += persons_int
             avg_t = round(self.flow_travel_sum[f.id] / arrived, 1) if arrived else None
             rlen = self.route_length_m.get(f.id, 0.0)
             avg_spd = round((rlen / avg_t) * 3.6, 1) if (avg_t and avg_t > 0 and rlen > 0) else None
+            if f.vehicle_counts is not None:
+                cfg_vph = round(sum(v for v in f.vehicle_counts.values() if v > 0), 1)
+            elif self.project.demand.vehicle_counts is not None:
+                cfg_vph = round(sum(v for v in self.project.demand.vehicle_counts.values() if v > 0), 1)
+            else:
+                cfg_vph = f.vehs_per_hour
             od.append(
                 ODMetrics(
                     key=f.id,
-                    configured_vph=f.vehs_per_hour,
+                    configured_vph=cfg_vph,
                     arrived=arrived,
                     throughput_vph=round(arrived * 3600.0 / sim_time, 0) if sim_time > 0 else 0.0,
+                    persons_moved=persons_int,
+                    persons_per_hour=round(persons_raw * 3600.0 / sim_time, 0) if sim_time > 0 else 0.0,
                     avg_travel_time_s=avg_t,
                     avg_speed_kmh=avg_spd,
                 )
@@ -723,4 +787,5 @@ class UserNetworkScenario(BaseScenario):
             roundabout_occupancy=0,
             uturn_count=self.uturn_count,
             teleports=self.teleports,
+            total_persons_moved=total_persons,
         )

@@ -91,6 +91,16 @@ BUILTIN_VTYPES: Dict[str, Dict[str, str]] = {
     },
 }
 
+DEFAULT_VEHICLE_OCCUPANCY: Dict[str, float] = {
+    "car": 3.0,
+    "bus": 50.0,
+    "auto_rickshaw": 3.0,
+    "motorcycle": 1.2,
+    "van": 6.0,
+    "truck": 1.5,
+    "sports": 2.0,
+}
+
 
 DrivingStyle = Literal["very_disciplined", "disciplined", "normal", "aggressive", "chaotic"]
 
@@ -206,6 +216,7 @@ class NetworkSettings(BaseModel):
     auto_stop_prob_pct: float = Field(default=10.0, ge=0.0, le=100.0)
     bus_stop_duration_s: float = Field(default=15.0, ge=1.0, le=120.0)
     auto_stop_duration_s: float = Field(default=8.0, ge=1.0, le=120.0)
+    vehicle_occupancy: Dict[str, float] = Field(default_factory=lambda: dict(DEFAULT_VEHICLE_OCCUPANCY))
 
 
 class JunctionDef(BaseModel):
@@ -225,6 +236,19 @@ class UTurnDef(BaseModel):
     direction: Literal["forward", "backward", "both"] = "forward"
     lanes: int = Field(default=1, ge=1, le=8)
     position_m: Optional[float] = Field(default=None, ge=0.0)
+
+
+class PedestrianCrossingDef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    position_m: float = Field(default=50.0, ge=5.0)
+    width_m: float = Field(default=4.0, ge=2.0, le=12.0)
+    vehicle_green_s: float = Field(default=45.0, ge=5.0, le=300.0)
+    ped_green_s: float = Field(default=15.0, ge=3.0, le=120.0)
+    amber_s: float = Field(default=3.0, ge=0.0, le=10.0)
+    offset_s: float = Field(default=0.0, ge=0.0, le=600.0)
+    name: Optional[str] = None
 
 
 class LandmarkDef(BaseModel):
@@ -251,6 +275,7 @@ class RoadDef(BaseModel):
     median_width_m: float = Field(default=0.0, ge=0.0, le=20.0)
     points: List[List[float]] = Field(default_factory=list)
     uturns: List[UTurnDef] = Field(default_factory=list)
+    crossings: List[PedestrianCrossingDef] = Field(default_factory=list)
     bus_only_lanes_forward: List[int] = Field(default_factory=list)
     bus_only_lanes_backward: List[int] = Field(default_factory=list)
     name: Optional[str] = None
@@ -300,13 +325,15 @@ class FlowDef(BaseModel):
     id: str
     from_junction: str = Field(alias="from")
     to_junction: str = Field(alias="to")
-    vehs_per_hour: float = Field(default=300.0, ge=0.0, le=15000.0)
+    vehs_per_hour: float = Field(default=300.0, ge=0.0, le=50000.0)
+    vehicle_counts: Optional[Dict[str, float]] = None
 
 
 class DemandDef(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     vehicle_mix: Dict[str, float] = Field(default_factory=lambda: {"car": 0.7, "van": 0.15, "motorcycle": 0.15})
+    vehicle_counts: Optional[Dict[str, float]] = None
     flows: List[FlowDef] = Field(default_factory=list)
 
 
@@ -615,6 +642,22 @@ def validate_network(project: NetworkProject) -> List[ValidationIssue]:
                         r.id,
                     )
 
+            # Validate mid-block pedestrian crossings on this road
+            seen_cx = set()
+            for cx in r.crossings:
+                if not ID_PATTERN.match(cx.id):
+                    add_err("invalid_id", f"Crossing id '{cx.id}' on road '{r.id}' must match [A-Za-z][A-Za-z0-9_]*.", "road", r.id)
+                if cx.id in seen_cx:
+                    add_err("duplicate_id", f"Duplicate crossing id '{cx.id}' on road '{r.id}'.", "road", r.id)
+                seen_cx.add(cx.id)
+                if cx.position_m < 5.0 or cx.position_m > length - 5.0:
+                    add_err(
+                        "crossing_out_of_bounds",
+                        f"Crossing '{cx.id}' position ({cx.position_m}m) must be at least 5m from both ends of road '{r.id}' ({length:.1f}m).",
+                        "road",
+                        r.id,
+                    )
+
     # 3. Traffic light junctions need >= 2 connected roads
     for j in project.junctions:
         if j.type == "traffic_light" and len(connected_roads.get(j.id, [])) < 2:
@@ -693,32 +736,63 @@ def validate_network(project: NetworkProject) -> List[ValidationIssue]:
                         sig.junction,
                     )
 
-    # 5. Demand: vehicle mix & flows
-    mix = project.demand.vehicle_mix
-    if not mix:
-        add_err("empty_vehicle_mix", "Demand vehicle_mix must specify at least one vehicle type.", "demand", None)
-    else:
-        for vt, share in mix.items():
+    # 5. Demand: absolute vehicle counts (preferred) or legacy vehicle_mix, plus flows
+    for vt, occ in project.settings.vehicle_occupancy.items():
+        if occ < 0:
+            add_err("negative_occupancy", f"Vehicle occupancy for '{vt}' cannot be negative.", "settings", vt)
+    if project.demand.vehicle_counts is not None:
+        for vt, cnt in project.demand.vehicle_counts.items():
             if vt not in BUILTIN_VTYPES:
                 add_err(
                     "unknown_vtype",
-                    f"Unknown vehicle type '{vt}' in vehicle_mix; allowed: {sorted(BUILTIN_VTYPES)}.",
+                    f"Unknown vehicle type '{vt}' in vehicle_counts; allowed: {sorted(BUILTIN_VTYPES)}.",
                     "demand",
                     vt,
                 )
-            if share < 0:
-                add_err("negative_share", f"Vehicle mix share for '{vt}' cannot be negative.", "demand", vt)
-        total_share = sum(mix.values())
-        if abs(total_share - 1.0) > 0.01:
-            add_err(
-                "invalid_mix_sum",
-                f"Vehicle mix shares sum to {total_share:.3f} (expected 1.0 ± 0.01).",
-                "demand",
-                None,
-            )
+            if cnt < 0:
+                add_err("negative_count", f"Vehicle count for '{vt}' cannot be negative.", "demand", vt)
+    else:
+        mix = project.demand.vehicle_mix
+        if not mix:
+            add_err("empty_vehicle_mix", "Demand vehicle_mix must specify at least one vehicle type.", "demand", None)
+        else:
+            for vt, share in mix.items():
+                if vt not in BUILTIN_VTYPES:
+                    add_err(
+                        "unknown_vtype",
+                        f"Unknown vehicle type '{vt}' in vehicle_mix; allowed: {sorted(BUILTIN_VTYPES)}.",
+                        "demand",
+                        vt,
+                    )
+                if share < 0:
+                    add_err("negative_share", f"Vehicle mix share for '{vt}' cannot be negative.", "demand", vt)
+            total_share = sum(mix.values())
+            if abs(total_share - 1.0) > 0.01:
+                add_err(
+                    "invalid_mix_sum",
+                    f"Vehicle mix shares sum to {total_share:.3f} (expected 1.0 ± 0.01).",
+                    "demand",
+                    None,
+                )
 
     seen_flows = set()
     for flow in project.demand.flows:
+        if flow.vehicle_counts is not None:
+            for vt, cnt in flow.vehicle_counts.items():
+                if vt not in BUILTIN_VTYPES:
+                    add_err(
+                        "unknown_vtype",
+                        f"Unknown vehicle type '{vt}' in flow '{flow.id}' vehicle_counts.",
+                        "flow",
+                        flow.id,
+                    )
+                if cnt < 0:
+                    add_err(
+                        "negative_count",
+                        f"Vehicle count for '{vt}' in flow '{flow.id}' cannot be negative.",
+                        "flow",
+                        flow.id,
+                    )
         if not ID_PATTERN.match(flow.id):
             add_err("invalid_id", f"Flow id '{flow.id}' must match [A-Za-z][A-Za-z0-9_]*.", "flow", flow.id)
         if flow.id in seen_flows:

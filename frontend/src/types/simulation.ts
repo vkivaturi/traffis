@@ -239,6 +239,17 @@ export interface TransitStopMarker {
   bus_only?: boolean;
 }
 
+export interface PedestrianCrossingMarker {
+  id: string;
+  tl_id: string;
+  name: string;
+  x: number;
+  y: number;
+  heading: number;
+  width_m: number;
+  road_width_m: number;
+}
+
 export interface NetworkGeometry {
   lanes: LaneShape[];
   connectors?: LaneShape[]; // internal junction lanes (turn paths), asphalt only
@@ -248,6 +259,7 @@ export interface NetworkGeometry {
   callouts?: MapCallout[];
   landmarks?: LandmarkBox[];
   bus_stops?: TransitStopMarker[];
+  crossings?: PedestrianCrossingMarker[];
   title?: string | null;
   roundabout?: RoundaboutInfo | null;
   yield_lanes: string[];
@@ -268,6 +280,8 @@ export interface ODMetrics {
   configured_vph: number;
   arrived: number;
   throughput_vph: number;
+  persons_moved?: number;
+  persons_per_hour?: number;
   avg_travel_time_s?: number | null; // mean depart -> arrival time of completed trips
   avg_speed_kmh?: number | null;      // mean speed in km/h
 }
@@ -285,6 +299,7 @@ export interface JunctionMetrics {
   roundabout_occupancy: number;
   uturn_count: number;
   teleports: number;
+  total_persons_moved?: number;
 }
 
 export interface CameraState {

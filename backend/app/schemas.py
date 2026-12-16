@@ -198,6 +198,17 @@ class TransitStopMarker(BaseModel):
     length_m: float = 14.0
     bus_only: bool = False
 
+class PedestrianCrossingMarker(BaseModel):
+    """Mid-block signalised zebra crossing rendered across a road."""
+    id: str
+    tl_id: str
+    name: str = ""
+    x: float
+    y: float
+    heading: float = 0.0
+    width_m: float = 4.0
+    road_width_m: float = 12.8
+
 class NetworkGeometry(BaseModel):
     """Arbitrary polyline geometry (curved roads) read from the compiled .net.xml."""
     lanes: List[LaneShape]
@@ -208,6 +219,7 @@ class NetworkGeometry(BaseModel):
     callouts: List[MapCallout] = []
     landmarks: List[LandmarkBox] = []
     bus_stops: List[TransitStopMarker] = []
+    crossings: List[PedestrianCrossingMarker] = []
     title: Optional[str] = None
     roundabout: Optional[RoundaboutInfo] = None
     yield_lanes: List[str] = []  # lanes whose downstream end gives way (ring entries, slip merge, U-turn)
@@ -238,6 +250,8 @@ class ODMetrics(BaseModel):
     configured_vph: float
     arrived: int = 0
     throughput_vph: float = 0.0
+    persons_moved: int = 0
+    persons_per_hour: float = 0.0
     avg_travel_time_s: Optional[float] = None  # mean depart -> arrival time of completed trips
     avg_speed_kmh: Optional[float] = None      # average journey speed in km/h
 
@@ -253,6 +267,7 @@ class JunctionMetrics(BaseModel):
     roundabout_occupancy: int = 0
     uturn_count: int = 0
     teleports: int = 0
+    total_persons_moved: int = 0
 
 class ScenarioSelectRequest(BaseModel):
     scenario_id: str

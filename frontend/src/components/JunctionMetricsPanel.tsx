@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ChevronDown, ChevronUp, CircleDot, Undo2, AlertTriangle } from 'lucide-react';
+import { ChevronDown, ChevronUp, CircleDot, Undo2, AlertTriangle, Users } from 'lucide-react';
 import type { JunctionMetrics } from '../types/simulation';
 
 interface JunctionMetricsPanelProps {
@@ -118,6 +118,46 @@ export const JunctionMetricsPanel: React.FC<JunctionMetricsPanelProps> = ({ metr
         </div>
       )}
 
+      {!isRoundabout && metrics.total_persons_moved !== undefined && (
+        <div
+          style={{
+            marginTop: '10px',
+            padding: '7px 10px',
+            backgroundColor: '#f0fdf4',
+            borderRadius: '6px',
+            border: '1px solid #bbf7d0',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          }}
+          title="Total persons moved across all directions (arrived vehicles × configured occupancy)"
+        >
+          <div
+            style={{
+              color: '#047857',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '5px',
+              fontSize: '0.66rem',
+              fontWeight: 700,
+              letterSpacing: '0.03em',
+            }}
+          >
+            <Users size={13} color="#059669" /> TOTAL PERSONS MOVED
+          </div>
+          <div
+            style={{
+              fontSize: '1.05rem',
+              fontWeight: 800,
+              fontFamily: 'var(--font-mono)',
+              color: '#065f46',
+            }}
+          >
+            {metrics.total_persons_moved.toLocaleString()}
+          </div>
+        </div>
+      )}
+
       {!collapsed && (
         <>
           {/* Per-arm inflow / outflow / delay */}
@@ -210,6 +250,28 @@ export const JunctionMetricsPanel: React.FC<JunctionMetricsPanelProps> = ({ metr
                     }}
                   />
                 </div>
+                {o.persons_moved !== undefined && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      marginTop: '3px',
+                      fontSize: '0.66rem',
+                      color: '#047857',
+                      fontFamily: 'var(--font-mono)',
+                    }}
+                    title="Persons moved in this direction (arrived vehicles × occupancy)"
+                  >
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', fontWeight: 600 }}>
+                      <Users size={10} color="#059669" />
+                      {o.persons_moved.toLocaleString()} persons
+                    </span>
+                    <span style={{ color: '#64748b' }}>
+                      {Math.round(o.persons_per_hour ?? 0).toLocaleString()} pax/h
+                    </span>
+                  </div>
+                )}
               </div>
             );
           })}

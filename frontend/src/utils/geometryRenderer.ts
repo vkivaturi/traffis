@@ -504,6 +504,80 @@ export const renderGeometryNetwork = (
     }
   }
 
+  // 7c. Mid-block Signalised Pedestrian Zebra Crossings
+  if (geo.crossings && geo.crossings.length > 0) {
+    const nowSec = (typeof performance !== 'undefined' ? performance.now() : Date.now()) / 1000;
+    for (const cx of geo.crossings) {
+      const px = sx(cx.x);
+      const py = sy(cx.y);
+      const stripeLenPx = Math.max(6, cx.width_m * zoom);
+      const spanPx = Math.max(10, cx.road_width_m * zoom);
+      const groups = (trafficLight?.signal_groups ?? []).filter((g) =>
+        g.id.startsWith(`${cx.tl_id}:`)
+      );
+      const isPedWalk = groups.length > 0 && groups.every((g) => g.state === 'red');
+
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.rotate(-cx.heading);
+
+      // Zebra stripes: white bars parallel to road travel, spaced perpendicular across carriageway
+      const numStripes = Math.max(4, Math.min(18, Math.round(cx.road_width_m / 1.1)));
+      const stepY = spanPx / numStripes;
+      const barThickness = Math.max(1.5, stepY * 0.52);
+      ctx.fillStyle = 'rgba(248, 250, 252, 0.92)';
+      for (let i = 0; i < numStripes; i++) {
+        const yPos = -spanPx / 2 + (i + 0.5) * stepY - barThickness / 2;
+        ctx.fillRect(-stripeLenPx / 2, yPos, stripeLenPx, barThickness);
+      }
+
+      // Animated pedestrian figures walking across the zebra stripes when vehicles have RED
+      if (isPedWalk && zoom >= 0.7) {
+        const pedCount = 5;
+        const pedRadius = Math.max(2.2, Math.min(4.5, 0.55 * zoom));
+        for (let p = 0; p < pedCount; p++) {
+          const dir = p % 2 === 0 ? 1 : -1;
+          const phase = ((nowSec * 0.28 + p * 0.23) % 1.0);
+          const pyLocal = dir === 1 ? -spanPx / 2 + phase * spanPx : spanPx / 2 - phase * spanPx;
+          const pxLocal = ((p - 2) * 0.18) * stripeLenPx;
+          ctx.fillStyle = '#0f172a';
+          ctx.beginPath();
+          ctx.arc(pxLocal, pyLocal, pedRadius + 1, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = p % 2 === 0 ? '#38bdf8' : '#fbbf24';
+          ctx.beginPath();
+          ctx.arc(pxLocal, pyLocal, pedRadius, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+
+      // Roadside WALK / WAIT pedestrian status pill
+      if (zoom >= 0.9) {
+        const badgeText = isPedWalk ? '🚶 WALK' : '✋ WAIT';
+        ctx.save();
+        ctx.font = `700 ${Math.max(8, Math.min(11, 1.9 * zoom))}px Inter, system-ui, sans-serif`;
+        const tw = ctx.measureText(badgeText).width + 10;
+        const th = 15;
+        const offsetDist = spanPx / 2 + 14;
+        const bx = px - Math.sin(cx.heading) * offsetDist;
+        const by = py - Math.cos(cx.heading) * offsetDist;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
+        ctx.strokeStyle = isPedWalk ? '#10b981' : '#ef4444';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.roundRect(bx - tw / 2, by - th / 2, tw, th, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = isPedWalk ? '#6ee7b7' : '#fca5a5';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(badgeText, bx, by);
+        ctx.restore();
+      }
+    }
+  }
+
   // 8. Arm labels: Nallagandla (NG), Flyover (FL), Tellapur (TL)
   const rects: LabelHitRect[] = [];
   ctx.font = '800 11px JetBrains Mono, monospace';

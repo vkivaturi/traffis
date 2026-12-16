@@ -20,6 +20,17 @@ export interface UTurnDef {
   position_m?: number | null;
 }
 
+export interface PedestrianCrossingDef {
+  id: string;
+  position_m: number;
+  width_m: number;
+  vehicle_green_s: number;
+  ped_green_s: number;
+  amber_s: number;
+  offset_s: number;
+  name?: string | null;
+}
+
 export interface LandmarkDef {
   id: string;
   text: string;
@@ -39,6 +50,7 @@ export interface NetworkSettings {
   auto_stop_prob_pct?: number;
   bus_stop_duration_s?: number;
   auto_stop_duration_s?: number;
+  vehicle_occupancy?: Record<string, number>;
 }
 
 export interface JunctionDef {
@@ -59,6 +71,7 @@ export interface RoadDef {
   median_width_m?: number;
   points: BendPoint[];
   uturns?: UTurnDef[];
+  crossings?: PedestrianCrossingDef[];
   bus_only_lanes_forward?: number[];
   bus_only_lanes_backward?: number[];
   name?: string | null;
@@ -100,10 +113,12 @@ export interface FlowDef {
   from: string;
   to: string;
   vehs_per_hour: number;
+  vehicle_counts?: Record<string, number> | null;
 }
 
 export interface DemandDef {
   vehicle_mix: Record<string, number>;
+  vehicle_counts?: Record<string, number> | null;
   flows: FlowDef[];
 }
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import subprocess
 import xml.etree.ElementTree as ET
@@ -20,6 +21,7 @@ from .schema import (
     DRIVING_STYLE_PROFILES,
     NetworkProject,
     ObstacleDef,
+    PedestrianCrossingDef,
     RoadDef,
     SignalPlanDef,
     UTurnDef,
@@ -36,7 +38,7 @@ from .schema import (
 
 logger = logging.getLogger("network_compiler")
 
-COMPILER_VERSION = "13"
+COMPILER_VERSION = "17"
 
 
 def write_text_safe(path: Path, content: str) -> None:
@@ -82,6 +84,7 @@ class CompileResult:
     warnings: List[str] = field(default_factory=list)
     flow_routes: Dict[str, List[str]] = field(default_factory=dict)  # flow_id -> list of edge IDs
     stop_meta: Dict[str, Dict[str, Any]] = field(default_factory=dict)  # stop_id -> {edge, lane, start_pos, end_pos, bus_only, name}
+    crossing_meta: List[Dict[str, Any]] = field(default_factory=list)  # pedestrian zebra crossing metadata
 
 
 def compute_project_hash(project: NetworkProject) -> str:
@@ -133,12 +136,14 @@ class _UTurnFlowSpec:
 
 @dataclass
 class _RoadLayout:
-    extra_nodes: List[Tuple[str, float, float]]
+    # (node_id, x, y, node_type) where node_type is "priority" or "traffic_light"
+    extra_nodes: List[Tuple[str, float, float, str]]
     edges: List[_EdgeSpec]
     connections: List[_ConnSpec]
     uturn_flows: List[_UTurnFlowSpec]
     # (road_id, direction) -> ordered list of _EdgeSpec along travel direction
     road_edges: Dict[Tuple[str, str], List[_EdgeSpec]]
+    crossing_meta: List[Dict[str, Any]] = field(default_factory=list)
 
 
 def _build_road_layout(project: NetworkProject) -> _RoadLayout:
@@ -146,11 +151,12 @@ def _build_road_layout(project: NetworkProject) -> _RoadLayout:
     width = project.settings.lane_width_m
     offset_sign = 1.0 if project.settings.drive_side == "left" else -1.0
 
-    extra_nodes: List[Tuple[str, float, float]] = []
+    extra_nodes: List[Tuple[str, float, float, str]] = []
     edges: List[_EdgeSpec] = []
     connections: List[_ConnSpec] = []
     uturn_flows: List[_UTurnFlowSpec] = []
     road_edges: Dict[Tuple[str, str], List[_EdgeSpec]] = {}
+    crossing_meta: List[Dict[str, Any]] = []
 
     for r in project.roads:
         speed_ms = (r.speed_kmh if r.speed_kmh is not None else project.settings.default_speed_kmh) / 3.6
@@ -158,7 +164,10 @@ def _build_road_layout(project: NetworkProject) -> _RoadLayout:
         total_len = road_length_m(r, junctions_by_id)
         median_offset = (r.median_width_m / 2.0) * offset_sign if (r.lanes_back > 0 and r.median_width_m > 0) else 0.0
 
-        if not r.uturns or r.lanes_back < 1:
+        active_uturns = r.uturns if r.lanes_back >= 1 else []
+        active_crossings = r.crossings or []
+
+        if not active_uturns and not active_crossings:
             fwd_shape = offset_polyline(base_poly, median_offset) if (r.points or median_offset != 0.0) else []
             fwd_edge = _EdgeSpec(
                 id=edge_id_for(r.id, "forward"),
@@ -196,21 +205,53 @@ def _build_road_layout(project: NetworkProject) -> _RoadLayout:
                 road_edges[(r.id, "backward")] = [bwd_edge]
             continue
 
-        # Road with 1+ U-turns: sort U-turns along forward direction and split polyline
-        sorted_uturns: List[Tuple[float, UTurnDef]] = []
-        for ut in r.uturns:
+        # Road with 1+ mid-road splits (U-turns and/or Pedestrian Crossings)
+        split_events: List[Tuple[float, str, Any]] = []
+        for ut in active_uturns:
             pos = ut.position_m if ut.position_m is not None else round(total_len / 2.0, 2)
             pos = max(5.0, min(total_len - 5.0, pos))
-            sorted_uturns.append((pos, ut))
-        sorted_uturns.sort(key=lambda item: item[0])
+            split_events.append((pos, "uturn", ut))
+        for cx in active_crossings:
+            pos = max(5.0, min(total_len - 5.0, cx.position_m))
+            split_events.append((pos, "crossing", cx))
+        split_events.sort(key=lambda item: item[0])
 
-        split_dists = [p for p, _ in sorted_uturns]
+        split_dists = [p for p, _, _ in split_events]
         sub_polys, split_pts = split_polyline_at_distances(base_poly, split_dists)
 
         node_chain = [r.from_junction]
-        for (_, ut), sp in zip(sorted_uturns, split_pts):
-            nid = f"ut_{r.id}_{ut.id}"
-            extra_nodes.append((nid, sp[0], sp[1]))
+        for idx_s, ((pos, kind, obj), sp) in enumerate(zip(split_events, split_pts)):
+            if kind == "uturn":
+                nid = f"ut_{r.id}_{obj.id}"
+                extra_nodes.append((nid, sp[0], sp[1], "priority"))
+            else:
+                nid = f"px_{r.id}_{obj.id}"
+                extra_nodes.append((nid, sp[0], sp[1], "traffic_light"))
+                # Compute road travel heading at the split point from adjacent sub-polyline
+                seg_poly = sub_polys[idx_s]
+                if len(seg_poly) >= 2:
+                    p1, p2 = seg_poly[-2], seg_poly[-1]
+                    hdg = math.atan2(p2[1] - p1[1], p2[0] - p1[0])
+                else:
+                    hdg = 0.0
+                total_road_w = (r.lanes + r.lanes_back) * width + (r.median_width_m if r.lanes_back > 0 else 0.0)
+                crossing_meta.append(
+                    {
+                        "id": f"{r.id}_{obj.id}",
+                        "tl_id": nid,
+                        "road_id": r.id,
+                        "name": obj.name or obj.id,
+                        "x": round(sp[0], 2),
+                        "y": round(sp[1], 2),
+                        "heading": round(hdg, 4),
+                        "width_m": float(obj.width_m),
+                        "road_width_m": round(total_road_w, 2),
+                        "vehicle_green_s": float(obj.vehicle_green_s),
+                        "ped_green_s": float(obj.ped_green_s),
+                        "amber_s": float(obj.amber_s),
+                        "offset_s": float(obj.offset_s),
+                    }
+                )
             node_chain.append(nid)
         node_chain.append(r.to_junction)
 
@@ -241,78 +282,76 @@ def _build_road_layout(project: NetworkProject) -> _RoadLayout:
         # Backward sub-edges ordered along backward travel (from to_junction -> from_junction)
         bwd_list: List[_EdgeSpec] = []
         num_subs = len(sub_polys)
-        cum_b = 0.0
-        for j in range(num_subs):
-            orig_i = num_subs - 1 - j
-            sub_p = list(reversed(sub_polys[orig_i]))
-            seg_len = (split_dists[orig_i] if orig_i < len(split_dists) else total_len) - (
-                split_dists[orig_i - 1] if orig_i > 0 else 0.0
-            )
-            shp = offset_polyline(sub_p, median_offset) if (len(sub_p) > 2 or median_offset != 0.0) else []
-            spec = _EdgeSpec(
-                id=f"{edge_id_for(r.id, 'backward')}_{j}",
-                from_node=node_chain[orig_i + 1],
-                to_node=node_chain[orig_i],
-                num_lanes=r.lanes_back,
-                speed_ms=speed_ms,
-                width=width,
-                shape=shp,
-                road_id=r.id,
-                direction="backward",
-                start_dist_m=cum_b,
-                end_dist_m=cum_b + seg_len,
-            )
-            edges.append(spec)
-            bwd_list.append(spec)
-            cum_b += seg_len
-        road_edges[(r.id, "backward")] = bwd_list
+        if r.lanes_back > 0:
+            cum_b = 0.0
+            for j in range(num_subs):
+                orig_i = num_subs - 1 - j
+                sub_p = list(reversed(sub_polys[orig_i]))
+                seg_len = (split_dists[orig_i] if orig_i < len(split_dists) else total_len) - (
+                    split_dists[orig_i - 1] if orig_i > 0 else 0.0
+                )
+                shp = offset_polyline(sub_p, median_offset) if (len(sub_p) > 2 or median_offset != 0.0) else []
+                spec = _EdgeSpec(
+                    id=f"{edge_id_for(r.id, 'backward')}_{j}",
+                    from_node=node_chain[orig_i + 1],
+                    to_node=node_chain[orig_i],
+                    num_lanes=r.lanes_back,
+                    speed_ms=speed_ms,
+                    width=width,
+                    shape=shp,
+                    road_id=r.id,
+                    direction="backward",
+                    start_dist_m=cum_b,
+                    end_dist_m=cum_b + seg_len,
+                )
+                edges.append(spec)
+                bwd_list.append(spec)
+                cum_b += seg_len
+            road_edges[(r.id, "backward")] = bwd_list
 
         # Explicit connections at each split node: straight-through + allowed U-turns
-        for i, (_, ut) in enumerate(sorted_uturns):
+        for i, (_, kind, obj) in enumerate(split_events):
             f_in = fwd_list[i]
             f_out = fwd_list[i + 1]
-            # At split node node_chain[i + 1]:
-            # backward entering this node is bwd_list[num_subs - 2 - i]
-            # backward leaving this node is bwd_list[num_subs - 1 - i]
-            b_in = bwd_list[num_subs - 2 - i]
-            b_out = bwd_list[num_subs - 1 - i]
-
-            # Straight-through connections
             for lane in range(r.lanes):
                 connections.append(_ConnSpec(f_in.id, f_out.id, lane, lane))
-            for lane in range(r.lanes_back):
-                connections.append(_ConnSpec(b_in.id, b_out.id, lane, lane))
 
-            # U-turn connections use innermost (median-side) lanes: highest lane indices.
-            # Reduce speed through the U-turn to 50% of the road's speed limit.
-            ut_lanes = min(ut.lanes, r.lanes, r.lanes_back)
-            uturn_speed_ms = max(2.0, round(speed_ms * 0.5, 2))
-            if ut.direction in ("forward", "both"):
-                for k in range(ut_lanes):
-                    connections.append(
-                        _ConnSpec(
-                            f_in.id,
-                            b_out.id,
-                            r.lanes - 1 - k,
-                            r.lanes_back - 1 - k,
-                            speed_ms=uturn_speed_ms,
-                            pass_priority=True,
-                            cont_pos=0.0,
-                        )
-                    )
-            if ut.direction in ("backward", "both"):
-                for k in range(ut_lanes):
-                    connections.append(
-                        _ConnSpec(
-                            b_in.id,
-                            f_out.id,
-                            r.lanes_back - 1 - k,
-                            r.lanes - 1 - k,
-                            speed_ms=uturn_speed_ms,
-                            pass_priority=True,
-                            cont_pos=0.0,
-                        )
-                    )
+            if r.lanes_back > 0:
+                b_in = bwd_list[num_subs - 2 - i]
+                b_out = bwd_list[num_subs - 1 - i]
+                for lane in range(r.lanes_back):
+                    connections.append(_ConnSpec(b_in.id, b_out.id, lane, lane))
+
+                if kind == "uturn":
+                    ut: UTurnDef = obj
+                    ut_lanes = min(ut.lanes, r.lanes, r.lanes_back)
+                    uturn_speed_ms = max(2.0, round(speed_ms * 0.5, 2))
+                    if ut.direction in ("forward", "both"):
+                        for k in range(ut_lanes):
+                            connections.append(
+                                _ConnSpec(
+                                    f_in.id,
+                                    b_out.id,
+                                    r.lanes - 1 - k,
+                                    r.lanes_back - 1 - k,
+                                    speed_ms=uturn_speed_ms,
+                                    pass_priority=True,
+                                    cont_pos=0.0,
+                                )
+                            )
+                    if ut.direction in ("backward", "both"):
+                        for k in range(ut_lanes):
+                            connections.append(
+                                _ConnSpec(
+                                    b_in.id,
+                                    f_out.id,
+                                    r.lanes_back - 1 - k,
+                                    r.lanes - 1 - k,
+                                    speed_ms=uturn_speed_ms,
+                                    pass_priority=True,
+                                    cont_pos=0.0,
+                                )
+                            )
 
     return _RoadLayout(
         extra_nodes=extra_nodes,
@@ -320,6 +359,7 @@ def _build_road_layout(project: NetworkProject) -> _RoadLayout:
         connections=connections,
         uturn_flows=uturn_flows,
         road_edges=road_edges,
+        crossing_meta=crossing_meta,
     )
 
 
@@ -359,8 +399,9 @@ def _write_nod_xml(project: NetworkProject, layout: _RoadLayout, path: Path) -> 
         lines.append(
             f'    <node id={quoteattr(j.id)} x="{j.x:g}" y="{j.y:g}" type={quoteattr(j.type)}{extra}/>'
         )
-    for nid, nx, ny in layout.extra_nodes:
-        lines.append(f'    <node id={quoteattr(nid)} x="{nx:g}" y="{ny:g}" type="priority"/>')
+    for nid, nx, ny, ntype in layout.extra_nodes:
+        tl_attr = ' tlType="static"' if ntype == "traffic_light" else ""
+        lines.append(f'    <node id={quoteattr(nid)} x="{nx:g}" y="{ny:g}" type={quoteattr(ntype)}{tl_attr}/>')
     lines.append("</nodes>")
     write_text_safe(path, "\n".join(lines) + "\n")
 
@@ -389,18 +430,20 @@ def _write_edg_xml(project: NetworkProject, layout: _RoadLayout, path: Path) -> 
         shape_attr = f" shape={quoteattr(shape_str)}" if shape_str else ""
         closed_set = closures.get((edge.road_id, edge.direction), set())
         bus_set = bus_lanes.get((edge.road_id, edge.direction), set()) - closed_set
-        special_lanes = sorted(closed_set | bus_set)
         header = (
             f'    <edge id={quoteattr(edge.id)} from={quoteattr(edge.from_node)} to={quoteattr(edge.to_node)} '
             f'numLanes="{edge.num_lanes}" speed="{edge.speed_ms:.3f}" width="{edge.width:g}"{shape_attr}'
         )
-        if special_lanes:
+        if bus_set or closed_set:
             lines.append(header + ">")
-            for lane_idx in special_lanes:
+            for lane_idx in range(edge.num_lanes):
                 if lane_idx in closed_set:
                     lines.append(f'        <lane index="{lane_idx}" disallow="all"/>')
-                else:
+                elif lane_idx in bus_set:
                     lines.append(f'        <lane index="{lane_idx}" allow="bus"/>')
+                elif bus_set:
+                    # When BRTS bus-only lanes exist on this edge, keep buses strictly in those lane(s)
+                    lines.append(f'        <lane index="{lane_idx}" disallow="bus"/>')
             lines.append("    </edge>")
         else:
             lines.append(header + "/>")
@@ -647,7 +690,7 @@ def _write_tll_xml(
     junction_responses: Dict[str, Dict[int, str]],
     path: Path,
 ) -> Optional[Path]:
-    if not project.signals:
+    if not project.signals and not layout.crossing_meta:
         return None
 
     roads_by_id = {r.id: r for r in project.roads}
@@ -727,12 +770,51 @@ def _write_tll_xml(
 
         lines.append("    </tlLogic>")
 
+    # Mid-block pedestrian zebra crossings: all-green -> amber -> all-red (pedestrians cross)
+    for cx in layout.crossing_meta:
+        tl_id = cx["tl_id"]
+        link_map = tl_links.get(tl_id)
+        if not link_map:
+            continue
+        num_links = max(link_map.keys()) + 1
+        wrote_any = True
+        lines.append(
+            f'    <tlLogic id={quoteattr(tl_id)} type="static" '
+            f'programID="traffis" offset="{cx["offset_s"]:g}">'
+        )
+        lines.append(f'        <phase duration="{cx["vehicle_green_s"]:g}" state="{"G" * num_links}"/>')
+        if cx["amber_s"] > 0:
+            lines.append(f'        <phase duration="{cx["amber_s"]:g}" state="{"y" * num_links}"/>')
+        lines.append(f'        <phase duration="{cx["ped_green_s"]:g}" state="{"r" * num_links}"/>')
+        lines.append("    </tlLogic>")
+
     lines.append("</additional>")
     if not wrote_any:
         return None
 
     write_text_safe(path, "\n".join(lines) + "\n")
     return path
+
+
+def _resolve_flow_vtype_rates(project: NetworkProject, flow_vph: float, flow_counts: Optional[Dict[str, float]]) -> Dict[str, float]:
+    """Return exact per-vehicle-type vehs/hour for a flow.
+
+    Priority:
+    1. Per-flow `vehicle_counts` (absolute veh/h per vehicle type)
+    2. Network-level `demand.vehicle_counts` (absolute veh/h per vehicle type)
+    3. Legacy `demand.vehicle_mix` shares multiplied by `flow_vph`
+    """
+    if flow_counts is not None:
+        return {vt: float(vph) for vt, vph in flow_counts.items() if vt in BUILTIN_VTYPES and vph > 0}
+    if project.demand.vehicle_counts is not None:
+        return {vt: float(vph) for vt, vph in project.demand.vehicle_counts.items() if vt in BUILTIN_VTYPES and vph > 0}
+    if flow_vph <= 0:
+        return {}
+    return {
+        vt: round(flow_vph * share, 2)
+        for vt, share in project.demand.vehicle_mix.items()
+        if vt in BUILTIN_VTYPES and share > 0
+    }
 
 
 def _write_rou_xml(
@@ -747,17 +829,13 @@ def _write_rou_xml(
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<routes xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
         'xsi:noNamespaceSchemaLocation="http://sumo.dlr.de/xsd/routes_file.xsd">',
-        '    <vTypeDistribution id="user_mix">',
     ]
 
     style_attrs = DRIVING_STYLE_PROFILES.get(project.settings.driving_style, DRIVING_STYLE_PROFILES["normal"])
-    for vid, share in project.demand.vehicle_mix.items():
-        if share <= 0:
-            continue
-        attrs = {"probability": f"{share:.4f}", **BUILTIN_VTYPES[vid], **style_attrs}
+    for vid, base_attrs in BUILTIN_VTYPES.items():
+        attrs = {**base_attrs, **style_attrs}
         attr_str = " ".join(f"{k}={quoteattr(v)}" for k, v in attrs.items())
-        lines.append(f'        <vType id={quoteattr(vid)} {attr_str}/>')
-    lines.append("    </vTypeDistribution>")
+        lines.append(f'    <vType id={quoteattr(vid)} {attr_str}/>')
     lines.append("")
 
     # Blockage obstacles as stationary vehicles with permanent stops
@@ -818,22 +896,55 @@ def _write_rou_xml(
     if blockages:
         lines.append("")
 
+    # Track which compiled edges have BRTS bus-only lanes or a closed lane 0
+    edge_has_brts: Set[str] = set()
+    edge_lane0_closed: Set[str] = set()
+    closed_lane0_roads: Set[Tuple[str, str]] = {
+        (obs.road, obs.direction)
+        for obs in project.obstacles
+        if obs.kind == "lane_closure" and obs.lane == 0
+    }
+    roads_by_id = {r.id: r for r in project.roads}
+    for edge in layout.edges:
+        r = roads_by_id.get(edge.road_id)
+        if r:
+            bl = r.bus_only_lanes_forward if edge.direction == "forward" else r.bus_only_lanes_backward
+            if bl:
+                edge_has_brts.add(edge.id)
+        if (edge.road_id, edge.direction) in closed_lane0_roads:
+            edge_lane0_closed.add(edge.id)
+
     is_chaotic = project.settings.driving_style == "chaotic"
     depart_pos_lat_attr = ' departPosLat="random"' if is_chaotic else ""
     for flow in project.demand.flows:
-        if flow.vehs_per_hour <= 0 or flow.id not in flow_routes:
+        if flow.id not in flow_routes:
             continue
-        lines.append(
-            f'    <flow id={quoteattr(flow.id)} route={quoteattr(f"r_{flow.id}")} type="user_mix" '
-            f'begin="0" end="100000" vehsPerHour="{flow.vehs_per_hour:g}" '
-            f'departLane="best" departPos="base"{depart_pos_lat_attr} departSpeed="max"/>'
-        )
+        start_edge = flow_routes[flow.id][0] if flow_routes[flow.id] else ""
+        vtype_rates = _resolve_flow_vtype_rates(project, flow.vehs_per_hour, flow.vehicle_counts)
+        for vt, vph in vtype_rates.items():
+            if vph <= 0:
+                continue
+            fid = f"{flow.id}__{vt}"
+            if vt == "bus" and start_edge not in edge_has_brts and start_edge not in edge_lane0_closed:
+                depart_lane = "0"
+            else:
+                depart_lane = "best"
+            lines.append(
+                f'    <flow id={quoteattr(fid)} route={quoteattr(f"r_{flow.id}")} type={quoteattr(vt)} '
+                f'begin="0" end="100000" vehsPerHour="{vph:g}" '
+                f'departLane="{depart_lane}" departPos="base"{depart_pos_lat_attr} departSpeed="max"/>'
+            )
     for utf in layout.uturn_flows:
-        lines.append(
-            f'    <flow id={quoteattr(utf.id)} route={quoteattr(utf.route_id)} type="user_mix" '
-            f'begin="0" end="100000" vehsPerHour="{utf.vehs_per_hour:g}" '
-            f'departLane="best" departPos="base" departSpeed="max"/>'
-        )
+        vtype_rates = _resolve_flow_vtype_rates(project, utf.vehs_per_hour, None)
+        for vt, vph in vtype_rates.items():
+            if vph <= 0:
+                continue
+            fid = f"{utf.id}__{vt}"
+            lines.append(
+                f'    <flow id={quoteattr(fid)} route={quoteattr(utf.route_id)} type={quoteattr(vt)} '
+                f'begin="0" end="100000" vehsPerHour="{vph:g}" '
+                f'departLane="best" departPos="base" departSpeed="max"/>'
+            )
 
     lines.append("</routes>")
     write_text_safe(path, "\n".join(lines) + "\n")
@@ -901,6 +1012,7 @@ def _write_stops_xml(
             "start_pos": round(start_pos, 2),
             "end_pos": round(end_pos, 2),
             "bus_only": is_bus_only,
+            "allows_bus": (not bus_only_set) or is_bus_only,
             "name": name_val,
         }
 
@@ -982,6 +1094,7 @@ def compile_network(project: NetworkProject, build_dir: Path, force: bool = Fals
                     warnings=meta.get("warnings", []),
                     flow_routes=meta.get("flow_routes", {}),
                     stop_meta=meta.get("stop_meta", {}),
+                    crossing_meta=meta.get("crossing_meta", []),
                 )
         except Exception:
             pass
@@ -1033,13 +1146,14 @@ def compile_network(project: NetworkProject, build_dir: Path, force: bool = Fals
                 "warnings": warnings,
                 "flow_routes": flow_routes,
                 "stop_meta": stop_meta,
+                "crossing_meta": layout.crossing_meta,
             },
             indent=2,
         )
         + "\n",
     )
 
-    logger.info("Compiled user network '%s' into %s (%d flows, %d stops)", nid, build_dir, len(flow_routes), len(stop_meta))
+    logger.info("Compiled user network '%s' into %s (%d flows, %d stops, %d crossings)", nid, build_dir, len(flow_routes), len(stop_meta), len(layout.crossing_meta))
     return CompileResult(
         network_id=nid,
         build_dir=build_dir,
@@ -1053,4 +1167,5 @@ def compile_network(project: NetworkProject, build_dir: Path, force: bool = Fals
         warnings=warnings,
         flow_routes=flow_routes,
         stop_meta=stop_meta,
+        crossing_meta=layout.crossing_meta,
     )

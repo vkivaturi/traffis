@@ -42,6 +42,7 @@ import type {
   NetworkRecord,
   ObstacleDef,
   ObstacleKind,
+  PedestrianCrossingDef,
   RoadDef,
   RoadDirection,
   SignalControllerType,
@@ -162,14 +163,14 @@ const NumericInput: React.FC<NumericInputProps> = ({
 const LAST_NETWORK_STORAGE_KEY = 'traffis_last_editor_network_id';
 const GRID_STEP_M = 10;
 
-const VEHICLE_TYPE_CATALOG: { id: string; label: string; color: string }[] = [
-  { id: 'car', label: 'Car', color: '#38bdf8' },
-  { id: 'bus', label: 'Bus', color: '#10b981' },
-  { id: 'motorcycle', label: 'Motorcycle', color: '#f59e0b' },
-  { id: 'auto_rickshaw', label: 'Auto-Rickshaw', color: '#facc15' },
-  { id: 'van', label: 'Van', color: '#a78bfa' },
-  { id: 'truck', label: 'Truck', color: '#94a3b8' },
-  { id: 'sports', label: 'Sports Car', color: '#f43f5e' },
+const VEHICLE_TYPE_CATALOG: { id: string; label: string; color: string; defaultOccupancy: number }[] = [
+  { id: 'car', label: 'Car', color: '#38bdf8', defaultOccupancy: 3 },
+  { id: 'bus', label: 'Bus', color: '#10b981', defaultOccupancy: 50 },
+  { id: 'motorcycle', label: 'Motorcycle', color: '#f59e0b', defaultOccupancy: 1.2 },
+  { id: 'auto_rickshaw', label: 'Auto-Rickshaw', color: '#facc15', defaultOccupancy: 3 },
+  { id: 'van', label: 'Van', color: '#a78bfa', defaultOccupancy: 6 },
+  { id: 'truck', label: 'Truck', color: '#94a3b8', defaultOccupancy: 1.5 },
+  { id: 'sports', label: 'Sports Car', color: '#f43f5e', defaultOccupancy: 2 },
 ];
 
 const DRIVING_STYLES: { id: DrivingStyle; label: string; desc: string; color: string }[] = [
@@ -514,6 +515,7 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
   const [cursorWorld, setCursorWorld] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [hoveredJunctionId, setHoveredJunctionId] = useState<string | null>(null);
   const [previewPhaseIdx, setPreviewPhaseIdx] = useState<number | null>(null);
+  const [expandedFlowId, setExpandedFlowId] = useState<string | null>(null);
 
   // Validation, save & compiled geometry preview
   const [issues, setIssues] = useState<ValidationIssue[]>([]);
@@ -1514,6 +1516,28 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText('B', ssx, ssy);
+      }
+
+      // Mid-block pedestrian zebra crossing markers along the road
+      for (const cx of r.crossings ?? []) {
+        const posM = Math.max(5, Math.min(totalRoadLen - 5, cx.position_m));
+        const [cxX, cxY] = pointAtDistance(pts, posM);
+        const [cxX2, cxY2] = pointAtDistance(pts, Math.min(totalRoadLen, posM + 1));
+        const hdg = Math.atan2(-(cxY2 - cxY), cxX2 - cxX);
+        const csx = sx(cxX);
+        const csy = sy(cxY);
+        const stripeLenPx = Math.max(6, cx.width_m * camera.zoom);
+        const spanPx = Math.max(10, roadWpx);
+        const nStripes = Math.max(4, Math.min(10, Math.round(spanPx / 4)));
+        const step = spanPx / nStripes;
+        ctx.save();
+        ctx.translate(csx, csy);
+        ctx.rotate(hdg);
+        ctx.fillStyle = 'rgba(248, 250, 252, 0.92)';
+        for (let i = 0; i < nStripes; i++) {
+          ctx.fillRect(-stripeLenPx / 2, -spanPx / 2 + i * step + step * 0.2, stripeLenPx, step * 0.55);
+        }
+        ctx.restore();
       }
 
       // Obstacle markers along the road
@@ -3850,6 +3874,253 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                     );
                   })()}
                 </div>
+
+                {/* Mid-Block Pedestrian Zebra Crossings (with Traffic Lights) */}
+                <div className="ne-subtle-divider">
+                  {(() => {
+                    const roadCrossings = selectedRoad.crossings ?? [];
+                    const roadLen = polylineLength(getRoadPolyline(selectedRoad, junctionsById));
+                    return (
+                      <>
+                        <div className="ne-section-head">
+                          <span className="ne-field-label" style={{ color: '#e2e8f0' }}>
+                            Pedestrian Crossings ({roadCrossings.length})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const existingIds = new Set(roadCrossings.map((c) => c.id));
+                              const newCx: PedestrianCrossingDef = {
+                                id: nextUniqueId('cx_', existingIds),
+                                position_m: Math.max(10, Math.round(roadLen / 2)),
+                                width_m: 4,
+                                vehicle_green_s: 45,
+                                ped_green_s: 15,
+                                amber_s: 3,
+                                offset_s: 0,
+                                name: `Crossing ${existingIds.size + 1}`,
+                              };
+                              commitProject((prev) => ({
+                                ...prev,
+                                roads: prev.roads.map((r) =>
+                                  r.id === selectedRoad.id
+                                    ? { ...r, crossings: [...(r.crossings ?? []), newCx] }
+                                    : r
+                                ),
+                              }));
+                            }}
+                            className="ne-link-btn ne-link-sky"
+                          >
+                            <Plus size={12} />
+                            Add Zebra Crossing
+                          </button>
+                        </div>
+
+                        {roadCrossings.map((cx) => (
+                          <div
+                            key={cx.id}
+                            style={{
+                              padding: '8px',
+                              borderRadius: '7px',
+                              border: '1px solid #1e293b',
+                              backgroundColor: '#0b1120',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: '6px',
+                            }}
+                          >
+                            <div className="ne-section-head">
+                              <span style={{ fontSize: '11px', fontWeight: 600, color: '#f8fafc' }}>
+                                Zebra · {cx.id}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  commitProject((prev) => ({
+                                    ...prev,
+                                    roads: prev.roads.map((r) =>
+                                      r.id === selectedRoad.id
+                                        ? {
+                                            ...r,
+                                            crossings: (r.crossings ?? []).filter(
+                                              (c) => c.id !== cx.id
+                                            ),
+                                          }
+                                        : r
+                                    ),
+                                  }))
+                                }
+                                className="ne-link-btn ne-link-rose"
+                                title="Remove crossing"
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            </div>
+
+                            <div className="ne-grid-2">
+                              <label className="ne-field">
+                                <span className="ne-field-label">Position (m)</span>
+                                <NumericInput
+                                  min={5}
+                                  max={Math.max(10, Math.round(roadLen - 5))}
+                                  fallback={Math.max(5, Math.round(roadLen / 2))}
+                                  value={cx.position_m}
+                                  onCommit={(position_m) =>
+                                    commitProject((prev) => ({
+                                      ...prev,
+                                      roads: prev.roads.map((r) =>
+                                        r.id === selectedRoad.id
+                                          ? {
+                                              ...r,
+                                              crossings: (r.crossings ?? []).map((c) =>
+                                                c.id === cx.id ? { ...c, position_m } : c
+                                              ),
+                                            }
+                                          : r
+                                      ),
+                                    }))
+                                  }
+                                  className="ne-input ne-input-full ne-mono"
+                                />
+                              </label>
+                              <label className="ne-field">
+                                <span className="ne-field-label">Zebra Width (m)</span>
+                                <NumericInput
+                                  min={2}
+                                  max={12}
+                                  fallback={4}
+                                  value={cx.width_m}
+                                  onCommit={(width_m) =>
+                                    commitProject((prev) => ({
+                                      ...prev,
+                                      roads: prev.roads.map((r) =>
+                                        r.id === selectedRoad.id
+                                          ? {
+                                              ...r,
+                                              crossings: (r.crossings ?? []).map((c) =>
+                                                c.id === cx.id ? { ...c, width_m } : c
+                                              ),
+                                            }
+                                          : r
+                                      ),
+                                    }))
+                                  }
+                                  className="ne-input ne-input-full ne-mono"
+                                />
+                              </label>
+                            </div>
+
+                            <div className="ne-grid-2">
+                              <label className="ne-field">
+                                <span className="ne-field-label">Vehicle Green (s)</span>
+                                <NumericInput
+                                  min={5}
+                                  max={300}
+                                  fallback={45}
+                                  value={cx.vehicle_green_s}
+                                  onCommit={(vehicle_green_s) =>
+                                    commitProject((prev) => ({
+                                      ...prev,
+                                      roads: prev.roads.map((r) =>
+                                        r.id === selectedRoad.id
+                                          ? {
+                                              ...r,
+                                              crossings: (r.crossings ?? []).map((c) =>
+                                                c.id === cx.id ? { ...c, vehicle_green_s } : c
+                                              ),
+                                            }
+                                          : r
+                                      ),
+                                    }))
+                                  }
+                                  className="ne-input ne-input-full ne-mono"
+                                />
+                              </label>
+                              <label className="ne-field">
+                                <span className="ne-field-label">Ped Green (s)</span>
+                                <NumericInput
+                                  min={3}
+                                  max={120}
+                                  fallback={15}
+                                  value={cx.ped_green_s}
+                                  onCommit={(ped_green_s) =>
+                                    commitProject((prev) => ({
+                                      ...prev,
+                                      roads: prev.roads.map((r) =>
+                                        r.id === selectedRoad.id
+                                          ? {
+                                              ...r,
+                                              crossings: (r.crossings ?? []).map((c) =>
+                                                c.id === cx.id ? { ...c, ped_green_s } : c
+                                              ),
+                                            }
+                                          : r
+                                      ),
+                                    }))
+                                  }
+                                  className="ne-input ne-input-full ne-mono"
+                                />
+                              </label>
+                            </div>
+
+                            <div className="ne-grid-2">
+                              <label className="ne-field">
+                                <span className="ne-field-label">Amber (s)</span>
+                                <NumericInput
+                                  min={0}
+                                  max={10}
+                                  fallback={3}
+                                  value={cx.amber_s}
+                                  onCommit={(amber_s) =>
+                                    commitProject((prev) => ({
+                                      ...prev,
+                                      roads: prev.roads.map((r) =>
+                                        r.id === selectedRoad.id
+                                          ? {
+                                              ...r,
+                                              crossings: (r.crossings ?? []).map((c) =>
+                                                c.id === cx.id ? { ...c, amber_s } : c
+                                              ),
+                                            }
+                                          : r
+                                      ),
+                                    }))
+                                  }
+                                  className="ne-input ne-input-full ne-mono"
+                                />
+                              </label>
+                              <label className="ne-field">
+                                <span className="ne-field-label">Offset (s)</span>
+                                <NumericInput
+                                  min={0}
+                                  max={600}
+                                  fallback={0}
+                                  value={cx.offset_s}
+                                  onCommit={(offset_s) =>
+                                    commitProject((prev) => ({
+                                      ...prev,
+                                      roads: prev.roads.map((r) =>
+                                        r.id === selectedRoad.id
+                                          ? {
+                                              ...r,
+                                              crossings: (r.crossings ?? []).map((c) =>
+                                                c.id === cx.id ? { ...c, offset_s } : c
+                                              ),
+                                            }
+                                          : r
+                                      ),
+                                    }))
+                                  }
+                                  className="ne-input ne-input-full ne-mono"
+                                />
+                              </label>
+                            </div>
+                          </div>
+                        ))}
+                      </>
+                    );
+                  })()}
+                </div>
               </>
             ) : selectedLandmark ? (
               <>
@@ -4195,49 +4466,47 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                   })()}
                 </div>
 
-                {/* Vehicle Types & Ratios */}
+                {/* Vehicle Volumes (Absolute veh/h per vehicle type) */}
                 <div className="ne-subtle-divider">
                   {(() => {
-                    const mix = project.demand.vehicle_mix;
-                    const enabledIds = Object.keys(mix).filter((k) => (mix[k] ?? 0) > 0);
-                    const totalPct = Math.round(
-                      Object.values(mix).reduce((acc, v) => acc + (v || 0), 0) * 100
+                    const fallbackBaseVph = project.demand.flows[0]?.vehs_per_hour || 400;
+                    const effectiveCounts: Record<string, number> = {};
+                    for (const vt of VEHICLE_TYPE_CATALOG) {
+                      if (project.demand.vehicle_counts) {
+                        effectiveCounts[vt.id] = Math.round(
+                          project.demand.vehicle_counts[vt.id] ?? 0
+                        );
+                      } else {
+                        effectiveCounts[vt.id] = Math.round(
+                          (project.demand.vehicle_mix[vt.id] ?? 0) * fallbackBaseVph
+                        );
+                      }
+                    }
+                    const totalPerFlowVph = Object.values(effectiveCounts).reduce(
+                      (acc, v) => acc + (v || 0),
+                      0
                     );
 
-                    const toggleVehicle = (vid: string, checked: boolean) => {
-                      if (!checked && enabledIds.length <= 1) return;
-                      const next: Record<string, number> = { ...mix };
-                      if (checked) {
-                        next[vid] = 0.15;
-                      } else {
-                        delete next[vid];
-                      }
-                      const normalized = normalizeVehicleMix(next);
+                    const updateVehicleCount = (vid: string, vph: number) => {
+                      const nextCounts: Record<string, number> = {
+                        ...effectiveCounts,
+                        [vid]: Math.max(0, vph),
+                      };
+                      const nextTotal = Object.values(nextCounts).reduce((a, b) => a + b, 0);
+                      const nextMix =
+                        nextTotal > 0
+                          ? normalizeVehicleMix(nextCounts)
+                          : project.demand.vehicle_mix;
                       commitProject((prev) => ({
                         ...prev,
-                        demand: { ...prev.demand, vehicle_mix: normalized },
-                      }));
-                    };
-
-                    const updateVehiclePct = (vid: string, pct: number) => {
-                      const clamped = Math.max(1, Math.min(100, pct));
-                      const newShare = clamped / 100;
-                      const others = enabledIds.filter((k) => k !== vid);
-                      const next: Record<string, number> = {};
-                      if (others.length === 0) {
-                        next[vid] = 1.0;
-                      } else {
-                        next[vid] = newShare;
-                        const remaining = Math.max(0.01, 1 - newShare);
-                        const otherSum = others.reduce((s, k) => s + (mix[k] || 0), 0) || others.length;
-                        for (const k of others) {
-                          next[k] = remaining * ((mix[k] || 1) / otherSum);
-                        }
-                      }
-                      const normalized = normalizeVehicleMix(next);
-                      commitProject((prev) => ({
-                        ...prev,
-                        demand: { ...prev.demand, vehicle_mix: normalized },
+                        demand: {
+                          ...prev.demand,
+                          vehicle_counts: nextCounts,
+                          vehicle_mix: nextMix,
+                          flows: prev.demand.flows.map((f) =>
+                            f.vehicle_counts ? f : { ...f, vehs_per_hour: nextTotal }
+                          ),
+                        },
                       }));
                     };
 
@@ -4245,23 +4514,25 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                       <>
                         <div className="ne-section-head">
                           <span style={{ fontSize: '12px', fontWeight: 600, color: '#cbd5e1' }}>
-                            Vehicle Mix
+                            Vehicle Volumes (veh/h)
                           </span>
                           <span
                             className="ne-mono"
                             style={{
                               fontSize: '11px',
-                              color: Math.abs(totalPct - 100) <= 1 ? '#6ee7b7' : '#fda4af',
+                              fontWeight: 700,
+                              color: totalPerFlowVph > 0 ? '#6ee7b7' : '#fda4af',
                             }}
+                            title="Cumulative vehicles/hr per default O-D flow"
                           >
-                            {totalPct}%
+                            {totalPerFlowVph.toLocaleString()} veh/h
                           </span>
                         </div>
 
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
                           {VEHICLE_TYPE_CATALOG.map((vt) => {
-                            const isEnabled = (mix[vt.id] ?? 0) > 0;
-                            const pct = Math.round((mix[vt.id] ?? 0) * 100);
+                            const count = effectiveCounts[vt.id] ?? 0;
+                            const isActive = count > 0;
                             return (
                               <div
                                 key={vt.id}
@@ -4269,19 +4540,13 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                                   display: 'flex',
                                   alignItems: 'center',
                                   gap: '7px',
-                                  padding: '5px 7px',
+                                  padding: '4px 7px',
                                   borderRadius: '7px',
                                   border: '1px solid #1e293b',
-                                  backgroundColor: isEnabled ? '#0b1120' : 'rgba(11, 17, 32, 0.4)',
-                                  opacity: isEnabled ? 1 : 0.65,
+                                  backgroundColor: isActive ? '#0b1120' : 'rgba(11, 17, 32, 0.45)',
+                                  opacity: isActive ? 1 : 0.72,
                                 }}
                               >
-                                <input
-                                  type="checkbox"
-                                  checked={isEnabled}
-                                  disabled={isEnabled && enabledIds.length <= 1}
-                                  onChange={(e) => toggleVehicle(vt.id, e.target.checked)}
-                                />
                                 <span
                                   style={{
                                     width: '8px',
@@ -4291,31 +4556,23 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                                     flexShrink: 0,
                                   }}
                                 />
-                                <span style={{ fontSize: '11px', color: '#e2e8f0', width: '84px' }}>
+                                <span style={{ fontSize: '11px', color: '#e2e8f0', flex: 1 }}>
                                   {vt.label}
                                 </span>
-                                {isEnabled ? (
-                                  <>
-                                    <input
-                                      type="range"
-                                      min={1}
-                                      max={100}
-                                      value={pct}
-                                      onChange={(e) => updateVehiclePct(vt.id, Number(e.target.value))}
-                                      style={{ flex: 1, minWidth: '50px' }}
-                                    />
-                                    <span
-                                      className="ne-mono"
-                                      style={{ fontSize: '11px', color: '#7dd3fc', width: '34px', textAlign: 'right' }}
-                                    >
-                                      {pct}%
-                                    </span>
-                                  </>
-                                ) : (
-                                  <span style={{ fontSize: '10px', color: '#64748b', marginLeft: 'auto' }}>
-                                    Off
-                                  </span>
-                                )}
+                                <NumericInput
+                                  min={0}
+                                  max={20000}
+                                  step={10}
+                                  fallback={0}
+                                  value={count}
+                                  onCommit={(v) => updateVehicleCount(vt.id, v)}
+                                  className="ne-input ne-mono"
+                                  style={{ width: '76px', padding: '3px 6px', textAlign: 'right' }}
+                                  title={`${vt.label} vehicles per hour`}
+                                />
+                                <span style={{ fontSize: '10px', color: '#64748b', width: '32px' }}>
+                                  veh/h
+                                </span>
                               </div>
                             );
                           })}
@@ -4325,137 +4582,369 @@ export const NetworkEditorPage: React.FC<NetworkEditorPageProps> = ({
                   })()}
                 </div>
 
+                {/* Persons per Vehicle (Occupancy) */}
+                <div className="ne-subtle-divider">
+                  <span style={{ fontSize: '12px', fontWeight: 600, color: '#cbd5e1' }}>
+                    Occupancy (Persons / Vehicle)
+                  </span>
+                  <div className="ne-grid-2">
+                    {VEHICLE_TYPE_CATALOG.map((vt) => {
+                      const occ =
+                        project.settings.vehicle_occupancy?.[vt.id] ?? vt.defaultOccupancy;
+                      return (
+                        <label key={vt.id} className="ne-field" style={{ gap: '3px' }}>
+                          <span
+                            className="ne-field-label"
+                            style={{ display: 'flex', alignItems: 'center', gap: '5px' }}
+                          >
+                            <span
+                              style={{
+                                width: '7px',
+                                height: '7px',
+                                borderRadius: '50%',
+                                backgroundColor: vt.color,
+                                flexShrink: 0,
+                              }}
+                            />
+                            {vt.label}
+                          </span>
+                          <NumericInput
+                            min={0}
+                            max={200}
+                            step={0.5}
+                            fallback={vt.defaultOccupancy}
+                            value={occ}
+                            onCommit={(val) =>
+                              commitProject((prev) => ({
+                                ...prev,
+                                settings: {
+                                  ...prev.settings,
+                                  vehicle_occupancy: {
+                                    ...Object.fromEntries(
+                                      VEHICLE_TYPE_CATALOG.map((c) => [c.id, c.defaultOccupancy])
+                                    ),
+                                    ...(prev.settings.vehicle_occupancy ?? {}),
+                                    [vt.id]: val,
+                                  },
+                                },
+                              }))
+                            }
+                            className="ne-input ne-input-full ne-mono"
+                            title={`Average persons carried per ${vt.label}`}
+                          />
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 {/* Quick O-D Flows Section */}
                 <div className="ne-subtle-divider">
-                  <div className="ne-section-head">
-                    <span style={{ fontSize: '12px', fontWeight: 600, color: '#cbd5e1' }}>
-                      O-D Flows ({project.demand.flows.length})
-                    </span>
-                    {boundaryJunctions.length >= 2 && (
-                      <button
-                        onClick={() => {
-                          const existing = new Set(project.demand.flows.map((f) => f.id));
-                          const from = boundaryJunctions[0].id;
-                          const to = boundaryJunctions[1].id;
-                          const flow: FlowDef = {
-                            id: nextUniqueId('flow_', existing),
-                            from,
-                            to,
-                            vehs_per_hour: 300,
-                          };
-                          commitProject((prev) => ({
-                            ...prev,
-                            demand: { ...prev.demand, flows: [...prev.demand.flows, flow] },
-                          }));
-                        }}
-                        className="ne-link-btn ne-link-sky"
-                      >
-                        <Plus size={12} />
-                        Add Flow
-                      </button>
-                    )}
-                  </div>
+                  {(() => {
+                    const defaultCounts: Record<string, number> = {};
+                    const fallbackBaseVph = project.demand.flows[0]?.vehs_per_hour || 400;
+                    for (const vt of VEHICLE_TYPE_CATALOG) {
+                      defaultCounts[vt.id] = project.demand.vehicle_counts
+                        ? Math.round(project.demand.vehicle_counts[vt.id] ?? 0)
+                        : Math.round((project.demand.vehicle_mix[vt.id] ?? 0) * fallbackBaseVph);
+                    }
+                    const defaultTotal = Object.values(defaultCounts).reduce((a, b) => a + b, 0);
 
-                  <div className="ne-flow-list">
-                    {project.demand.flows.map((flow) => (
-                      <div key={flow.id} className="ne-flow-row">
-                        <select
-                          value={flow.from}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            commitProject((prev) => ({
-                              ...prev,
-                              demand: {
-                                ...prev.demand,
-                                flows: prev.demand.flows.map((f) =>
-                                  f.id === flow.id ? { ...f, from: val } : f
-                                ),
-                              },
-                            }));
-                          }}
-                        >
-                          {boundaryJunctions.map((j) => (
-                            <option key={j.id} value={j.id}>
-                              {j.id}
-                            </option>
-                          ))}
-                        </select>
-                        <span style={{ color: '#64748b' }}>→</span>
-                        <select
-                          value={flow.to}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            commitProject((prev) => ({
-                              ...prev,
-                              demand: {
-                                ...prev.demand,
-                                flows: prev.demand.flows.map((f) =>
-                                  f.id === flow.id ? { ...f, to: val } : f
-                                ),
-                              },
-                            }));
-                          }}
-                        >
-                          {boundaryJunctions.map((j) => (
-                            <option key={j.id} value={j.id}>
-                              {j.id}
-                            </option>
-                          ))}
-                        </select>
-                        <NumericInput
-                          min={0}
-                          max={15000}
-                          step={50}
-                          fallback={0}
-                          value={flow.vehs_per_hour}
-                          onCommit={(vph) => {
-                            commitProject((prev) => ({
-                              ...prev,
-                              demand: {
-                                ...prev.demand,
-                                flows: prev.demand.flows.map((f) =>
-                                  f.id === flow.id ? { ...f, vehs_per_hour: vph } : f
-                                ),
-                              },
-                            }));
-                          }}
-                          title="Vehicles per hour"
-                        />
-                        {flow.from === flow.to && (
-                          <span
-                            style={{
-                              fontSize: '9px',
-                              fontWeight: 700,
-                              color: '#fbbf24',
-                              backgroundColor: 'rgba(245, 158, 11, 0.16)',
-                              border: '1px solid rgba(245, 158, 11, 0.4)',
-                              borderRadius: '4px',
-                              padding: '1px 4px',
-                            }}
-                            title="Same-origin U-turn flow"
-                          >
-                            U
+                    const flowCumulativeVph = (f: FlowDef): number => {
+                      if (f.vehicle_counts) {
+                        return Math.round(
+                          Object.values(f.vehicle_counts).reduce((a, b) => a + (b || 0), 0)
+                        );
+                      }
+                      if (project.demand.vehicle_counts) {
+                        return defaultTotal;
+                      }
+                      return Math.round(f.vehs_per_hour);
+                    };
+
+                    const grandTotalVph = project.demand.flows.reduce(
+                      (acc, f) => acc + flowCumulativeVph(f),
+                      0
+                    );
+
+                    return (
+                      <>
+                        <div className="ne-section-head">
+                          <span style={{ fontSize: '12px', fontWeight: 600, color: '#cbd5e1' }}>
+                            O-D Flows ({project.demand.flows.length}) ·{' '}
+                            <span className="ne-mono" style={{ color: '#7dd3fc' }}>
+                              {grandTotalVph.toLocaleString()} veh/h
+                            </span>
                           </span>
-                        )}
-                        <button
-                          onClick={() =>
-                            commitProject((prev) => ({
-                              ...prev,
-                              demand: {
-                                ...prev.demand,
-                                flows: prev.demand.flows.filter((f) => f.id !== flow.id),
-                              },
-                            }))
-                          }
-                          className="ne-link-btn ne-link-rose"
-                          style={{ marginLeft: 'auto' }}
-                          title="Remove flow"
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
+                          {boundaryJunctions.length >= 2 && (
+                            <button
+                              onClick={() => {
+                                const existing = new Set(project.demand.flows.map((f) => f.id));
+                                const from = boundaryJunctions[0].id;
+                                const to = boundaryJunctions[1].id;
+                                const flow: FlowDef = {
+                                  id: nextUniqueId('flow_', existing),
+                                  from,
+                                  to,
+                                  vehs_per_hour: defaultTotal || 300,
+                                };
+                                commitProject((prev) => ({
+                                  ...prev,
+                                  demand: { ...prev.demand, flows: [...prev.demand.flows, flow] },
+                                }));
+                              }}
+                              className="ne-link-btn ne-link-sky"
+                            >
+                              <Plus size={12} />
+                              Add Flow
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="ne-flow-list">
+                          {project.demand.flows.map((flow) => {
+                            const isCustom = Boolean(flow.vehicle_counts);
+                            const isExpanded = expandedFlowId === flow.id;
+                            const cumVph = flowCumulativeVph(flow);
+                            const activeCounts: Record<string, number> = flow.vehicle_counts ?? {
+                              ...defaultCounts,
+                            };
+
+                            const setFlowVehicleCount = (vid: string, vph: number) => {
+                              const nextCounts: Record<string, number> = {
+                                ...activeCounts,
+                                [vid]: Math.max(0, vph),
+                              };
+                              const nextSum = Object.values(nextCounts).reduce(
+                                (a, b) => a + (b || 0),
+                                0
+                              );
+                              commitProject((prev) => ({
+                                ...prev,
+                                demand: {
+                                  ...prev.demand,
+                                  flows: prev.demand.flows.map((f) =>
+                                    f.id === flow.id
+                                      ? {
+                                          ...f,
+                                          vehicle_counts: nextCounts,
+                                          vehs_per_hour: nextSum,
+                                        }
+                                      : f
+                                  ),
+                                },
+                              }));
+                            };
+
+                            return (
+                              <div
+                                key={flow.id}
+                                style={{
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  gap: '5px',
+                                  padding: '6px',
+                                  borderRadius: '7px',
+                                  border: isCustom
+                                    ? '1px solid rgba(56, 189, 248, 0.4)'
+                                    : '1px solid #1e293b',
+                                  backgroundColor: '#0b1120',
+                                }}
+                              >
+                                <div
+                                  className="ne-flow-row"
+                                  style={{ padding: 0, border: 'none', background: 'transparent' }}
+                                >
+                                  <select
+                                    value={flow.from}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      commitProject((prev) => ({
+                                        ...prev,
+                                        demand: {
+                                          ...prev.demand,
+                                          flows: prev.demand.flows.map((f) =>
+                                            f.id === flow.id ? { ...f, from: val } : f
+                                          ),
+                                        },
+                                      }));
+                                    }}
+                                  >
+                                    {boundaryJunctions.map((j) => (
+                                      <option key={j.id} value={j.id}>
+                                        {j.id}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <span style={{ color: '#64748b' }}>→</span>
+                                  <select
+                                    value={flow.to}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      commitProject((prev) => ({
+                                        ...prev,
+                                        demand: {
+                                          ...prev.demand,
+                                          flows: prev.demand.flows.map((f) =>
+                                            f.id === flow.id ? { ...f, to: val } : f
+                                          ),
+                                        },
+                                      }));
+                                    }}
+                                  >
+                                    {boundaryJunctions.map((j) => (
+                                      <option key={j.id} value={j.id}>
+                                        {j.id}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <span
+                                    className="ne-mono"
+                                    style={{
+                                      fontSize: '11px',
+                                      fontWeight: 700,
+                                      color: '#6ee7b7',
+                                      marginLeft: 'auto',
+                                    }}
+                                    title="Cumulative vehicles/hr for this O-D flow"
+                                  >
+                                    {cumVph.toLocaleString()}
+                                  </span>
+                                  {flow.from === flow.to && (
+                                    <span
+                                      style={{
+                                        fontSize: '9px',
+                                        fontWeight: 700,
+                                        color: '#fbbf24',
+                                        backgroundColor: 'rgba(245, 158, 11, 0.16)',
+                                        border: '1px solid rgba(245, 158, 11, 0.4)',
+                                        borderRadius: '4px',
+                                        padding: '1px 4px',
+                                      }}
+                                      title="Same-origin U-turn flow"
+                                    >
+                                      U
+                                    </span>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedFlowId(isExpanded ? null : flow.id)
+                                    }
+                                    className="ne-link-btn ne-link-sky"
+                                    style={{ fontSize: '10px', padding: '2px 5px' }}
+                                    title="Edit per-vehicle-type veh/h for this O-D flow"
+                                  >
+                                    {isExpanded ? 'Hide' : isCustom ? 'Custom' : 'Edit'}
+                                  </button>
+                                  <button
+                                    onClick={() =>
+                                      commitProject((prev) => ({
+                                        ...prev,
+                                        demand: {
+                                          ...prev.demand,
+                                          flows: prev.demand.flows.filter((f) => f.id !== flow.id),
+                                        },
+                                      }))
+                                    }
+                                    className="ne-link-btn ne-link-rose"
+                                    title="Remove flow"
+                                  >
+                                    <Trash2 size={12} />
+                                  </button>
+                                </div>
+
+                                {isExpanded && (
+                                  <div
+                                    style={{
+                                      borderTop: '1px solid #1e293b',
+                                      paddingTop: '6px',
+                                      display: 'flex',
+                                      flexDirection: 'column',
+                                      gap: '4px',
+                                    }}
+                                  >
+                                    <div className="ne-section-head">
+                                      <span style={{ fontSize: '10px', color: '#94a3b8' }}>
+                                        {isCustom
+                                          ? 'Custom veh/h for this flow'
+                                          : 'Using network volumes (edit to customize)'}
+                                      </span>
+                                      {isCustom && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            commitProject((prev) => ({
+                                              ...prev,
+                                              demand: {
+                                                ...prev.demand,
+                                                flows: prev.demand.flows.map((f) =>
+                                                  f.id === flow.id
+                                                    ? {
+                                                        ...f,
+                                                        vehicle_counts: null,
+                                                        vehs_per_hour: defaultTotal,
+                                                      }
+                                                    : f
+                                                ),
+                                              },
+                                            }))
+                                          }
+                                          className="ne-link-btn ne-link-amber"
+                                          style={{ fontSize: '10px' }}
+                                        >
+                                          Reset to Default
+                                        </button>
+                                      )}
+                                    </div>
+                                    <div className="ne-grid-2">
+                                      {VEHICLE_TYPE_CATALOG.map((vt) => (
+                                        <label
+                                          key={vt.id}
+                                          className="ne-field"
+                                          style={{ gap: '2px' }}
+                                        >
+                                          <span
+                                            style={{
+                                              fontSize: '10px',
+                                              color: '#cbd5e1',
+                                              display: 'flex',
+                                              alignItems: 'center',
+                                              gap: '4px',
+                                            }}
+                                          >
+                                            <span
+                                              style={{
+                                                width: '6px',
+                                                height: '6px',
+                                                borderRadius: '50%',
+                                                backgroundColor: vt.color,
+                                              }}
+                                            />
+                                            {vt.label}
+                                          </span>
+                                          <NumericInput
+                                            min={0}
+                                            max={20000}
+                                            step={10}
+                                            fallback={0}
+                                            value={Math.round(activeCounts[vt.id] ?? 0)}
+                                            onCommit={(v) => setFlowVehicleCount(vt.id, v)}
+                                            className="ne-input ne-input-full ne-mono"
+                                            style={{ padding: '2px 5px', fontSize: '11px' }}
+                                          />
+                                        </label>
+                                      ))}
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </>
+                    );
+                  })()}
                 </div>
 
                 {activeRecord && !activeRecord.read_only && (

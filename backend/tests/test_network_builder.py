@@ -317,7 +317,7 @@ class TestHeadlessSumoSmoke(unittest.TestCase):
             try:
                 scenario.reset_state()
                 saw_uturn_return = False
-                for _ in range(250):  # 25s
+                for _ in range(400):  # 40s
                     traci.simulationStep()
                     scenario.on_step()
                     for vid in traci.vehicle.getIDList():
@@ -480,13 +480,122 @@ class TestHeadlessSumoSmoke(unittest.TestCase):
             try:
                 scenario.reset_state()
                 saw_stopped_bus_or_auto = False
-                for _ in range(250):  # 25s
+                saw_bus = False
+                for _ in range(400):  # 40s
                     traci.simulationStep()
                     scenario.on_step()
                     for vid in traci.vehicle.getIDList():
+                        if traci.vehicle.getTypeID(vid) == "bus":
+                            saw_bus = True
+                            self.assertEqual(
+                                traci.vehicle.getLaneID(vid),
+                                "A_B_f_2",
+                                "Expected buses to stay strictly in the BRTS bus-only lane A_B_f_2",
+                            )
                         if traci.vehicle.isStopped(vid):
                             saw_stopped_bus_or_auto = True
+                self.assertTrue(saw_bus, "Expected at least one bus to spawn in BRTS lane")
                 self.assertTrue(saw_stopped_bus_or_auto, "Expected buses/autos to stop at configured <busStop>s in SUMO")
+                jm = scenario.get_junction_metrics()
+                self.assertIsNotNone(jm)
+                self.assertGreater(jm.total_persons_moved, 0)
+                self.assertEqual(jm.od[0].persons_moved, jm.total_persons_moved)
+                self.assertGreater(jm.od[0].persons_per_hour, 0)
+            finally:
+                try:
+                    traci.close(wait=False)
+                except Exception:
+                    pass
+                if hasattr(traci.main, "_connections"):
+                    traci.main._connections.pop("default", None)
+                    traci.main._connections.pop("", None)
+
+    def test_absolute_vehicle_counts_emit_independent_flows(self):
+        data = _minimal_valid_dict()
+        data["id"] = "abs_counts"
+        data["demand"] = {
+            "vehicle_counts": {"car": 500, "bus": 60, "motorcycle": 300},
+            "flows": [
+                {"id": "A_to_B", "from": "A", "to": "B", "vehs_per_hour": 860},
+                {
+                    "id": "B_to_A",
+                    "from": "B",
+                    "to": "A",
+                    "vehs_per_hour": 240,
+                    "vehicle_counts": {"car": 200, "bus": 40},
+                },
+            ],
+        }
+        project = NetworkProject.model_validate(data)
+        self.assertEqual(validate_network(project), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            res = compile_network(project, Path(tmp))
+            rou_xml = res.route_file.read_text(encoding="utf-8")
+            self.assertIn('id="A_to_B__car" route="r_A_to_B" type="car"', rou_xml)
+            self.assertIn('vehsPerHour="500"', rou_xml)
+            self.assertIn('id="A_to_B__bus" route="r_A_to_B" type="bus"', rou_xml)
+            self.assertIn('vehsPerHour="60" departLane="0"', rou_xml)
+            self.assertIn('id="B_to_A__car" route="r_B_to_A" type="car"', rou_xml)
+            self.assertIn('vehsPerHour="200" departLane="best"', rou_xml)
+            self.assertIn('id="B_to_A__bus" route="r_B_to_A" type="bus"', rou_xml)
+            self.assertIn('vehsPerHour="40" departLane="0"', rou_xml)
+
+    def test_midblock_pedestrian_zebra_crossing_in_sumo(self):
+        data = _minimal_valid_dict()
+        data["id"] = "zebra_crossing_test"
+        data["roads"][0]["crossings"] = [
+            {
+                "id": "cx1",
+                "position_m": 100,
+                "width_m": 4.5,
+                "vehicle_green_s": 5,
+                "ped_green_s": 10,
+                "amber_s": 2,
+                "offset_s": 0,
+                "name": "School Zebra",
+            }
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            net_json = Path(tmp) / "network.json"
+            net_json.write_text(json.dumps(data), encoding="utf-8")
+            scenario = UserNetworkScenario(net_json, build_dir=Path(tmp) / "build")
+            scenario.reload_settings()
+
+            net_info = scenario.get_network_info()
+            self.assertEqual(len(net_info.geometry.crossings), 1)
+            self.assertEqual(net_info.geometry.crossings[0].tl_id, "px_A_B_cx1")
+            self.assertTrue(len(net_info.geometry.signal_heads) >= 2)
+
+            tll_xml = (Path(tmp) / "build" / "zebra_crossing_test.tll.xml").read_text(encoding="utf-8")
+            self.assertIn('id="px_A_B_cx1" type="static"', tll_xml)
+            self.assertIn('duration="5" state="GGGG"', tll_xml)
+            self.assertIn('duration="2" state="yyyy"', tll_xml)
+            self.assertIn('duration="10" state="rrrr"', tll_xml)
+
+            cmd = [
+                settings.SUMO_BINARY,
+                "-c",
+                scenario.sumocfg_file,
+                "--step-length",
+                str(settings.STEP_LENGTH),
+                "--start",
+                "--quit-on-end",
+                "--no-step-log",
+                "true",
+                "--no-warnings",
+                "true",
+            ]
+            traci.start(cmd, stdout=subprocess.DEVNULL)
+            try:
+                scenario.reset_state()
+                saw_red_phase = False
+                for _ in range(120):  # 12s -> crosses into the red ped phase after 7s
+                    traci.simulationStep()
+                    scenario.on_step()
+                    tl = scenario.get_traffic_light_data()
+                    if tl and tl.signal_groups and all(g.state == "red" for g in tl.signal_groups):
+                        saw_red_phase = True
+                self.assertTrue(saw_red_phase, "Expected zebra crossing signal to enter all-red pedestrian walk phase")
             finally:
                 try:
                     traci.close(wait=False)
